@@ -1,0 +1,624 @@
+fb: GPU scan-out copy for the SMMU scanout, so the next frame is drawn while this one waits for the panel
+
+CoreAnimation renders into two surfaces and reuses one as soon as SwapWait answers. Under the GPU scanout the panel
+reads CoreAnimation's surface, so SwapWait has to wait for the latch (sweetfb_swapsync=1; answering earlier draws
+into the surface on the panel and the whole screen flickers), and drawing, GPU work and the wait for the refresh run
+strictly in series: 34-43 fps while scrolling on raphael. With sweetfb_gpucopy=1 (or sysctl kern.sweet_fb_gpucopy=1
+at run time) every frame is copied by the GPU's 2D engine (one CP_BLIT, ~1-2 ms) into one of three buffers that
+belong to the framebuffer; the pipe scans that buffer once the copy landed and the swap completes then, so the wait
+for the refresh overlaps the next frame. The GPU runs one ring in order, so the copy reads the surface before any
+later draw into it. Surfaces and buffers are mapped into the GPU page by page (no low pool needed); the A640 gets
+its own RB_DBG_ECO_CNTL value around the blit. With no buffer free the next swap waits, which holds CoreAnimation to
+the panel rate. Off by default; kern.sweet_fb shows gpucopy/gc_copies/gc_drops/gc_busy.
+
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -4195,6 +4195,144 @@
+ }
+ 
+ /*
++ * 0310: the scan-out copy for the SMMU scanout (SweetFramebuffer, sweetfb_gpucopy=1 / kern.sweet_fb_gpucopy). The
++ * framebuffer maps CoreAnimation's surfaces and its three scan-out buffers into the GPU page by page (none of them is
++ * contiguous, there is no low pool) and copies each frame by GPU address with the same 2D-engine CP_BLIT as
++ * sweet_gpu_blit. The A640 takes its own RB_DBG_ECO_CNTL value around the blit (Mesa freedreno_devices.py magic_regs:
++ * a630 RB_DBG_ECO_CNTL_blit 0x05100000, a640 0x04100000, which is also its RB_DBG_ECO_CNTL).
++ */
++#define RB_DBG_ECO_CNTL_A640            0x04100000u
++
++uint64_t sweet_gpu_map_pages(const uint64_t *pa, uint32_t n, uint64_t *taken_out);
++uint64_t
++sweet_gpu_map_pages(const uint64_t *pa, uint32_t n, uint64_t *taken_out)
++{
++	uint64_t iova = 0, taken = 0;
++
++	*taken_out = 0;
++	if (pa == NULL || n == 0) {
++		return 0;
++	}
++	sweet_gpu_lock();
++	if (!sweet_gpu_ready() || !sweet_gpu_iova_alloc((uint64_t)n << 12, &iova, &taken)) {
++		sweet_gpu_unlock();
++		return 0;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		if ((pa[i] & 0xfff) != 0 || !sweet_gpu_vm_map(iova + ((uint64_t)i << 12), pa[i], false)) {
++			sweet_gpu_vm_unmap(iova, (uint64_t)i << 12);
++			sweet_gpu_iova_free(iova, taken);
++			sweet_gpu_unlock();
++			return 0;
++		}
++	}
++	sweet_gpu_vm_flush();
++	sweet_gpu_unlock();
++	*taken_out = taken;
++	return iova;
++}
++
++void sweet_gpu_unmap_pages(uint64_t iova, uint32_t n, uint64_t taken);
++void
++sweet_gpu_unmap_pages(uint64_t iova, uint32_t n, uint64_t taken)
++{
++	if (iova == 0 || n == 0) {
++		return;
++	}
++	sweet_gpu_lock();
++	if (a630_dev.ready) {
++		sweet_gpu_vm_unmap(iova, (uint64_t)n << 12);
++		sweet_gpu_iova_free(iova, taken);
++	}
++	sweet_gpu_unlock();
++}
++
++/* Copy w x h RGBA8 texels between two GPU addresses (linear, 64-byte aligned, pitches multiples of 64). Fence or 0. */
++uint32_t sweet_gpu_blit_iova(uint64_t src, uint32_t src_pitch, uint64_t dst, uint32_t dst_pitch, uint32_t w, uint32_t h);
++uint32_t
++sweet_gpu_blit_iova(uint64_t src, uint32_t src_pitch, uint64_t dst, uint32_t dst_pitch, uint32_t w, uint32_t h)
++{
++	uint32_t fence = 0;
++
++	if (w == 0 || h == 0 || w > 0x4000 || h > 0x4000 || ((src | dst | src_pitch | dst_pitch) & 63)) {
++		return 0;
++	}
++	sweet_gpu_lock();
++	if (!sweet_gpu_ready()) {
++		sweet_gpu_unlock();
++		return 0;
++	}
++	if (!blit_ib) {
++		if (dma_alloc(BLIT_IB_BYTES, &blit_ib, &blit_ib_pa) && (blit_ib_iova = blit_map(blit_ib_pa, BLIT_IB_BYTES)) == 0) {
++			blit_ib = 0;    /* the page stays allocated: once per boot at most */
++		}
++		if (!blit_ib) {
++			sweet_gpu_unlock();
++			return 0;
++		}
++	}
++	const uint32_t eco_blit = gb->a640 ? RB_DBG_ECO_CNTL_A640 : RB_DBG_ECO_CNTL_BLIT_A630;
++	const uint32_t eco_after = gb->a640 ? RB_DBG_ECO_CNTL_A640 : 0;
++	unsigned slot = blit_slot++ % (BLIT_IB_BYTES / BLIT_IB_SLOT);
++	volatile uint32_t *ib = (volatile uint32_t *)(blit_ib + slot * BLIT_IB_SLOT);
++	uint64_t junk = blit_ib_iova + slot * BLIT_IB_SLOT + BLIT_IB_SLOT - 16;
++	unsigned n = 0;
++
++	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
++	ib[n++] = pkt4(A6XX_RB_CCU_CNTL, 1);
++	ib[n++] = RB_CCU_CNTL_SYSMEM_A630;
++	ib[n++] = pkt4(A6XX_RB_2D_BLIT_CNTL, 1);
++	ib[n++] = BLIT_CNTL_RGBA8;
++	ib[n++] = pkt4(A6XX_GRAS_2D_BLIT_CNTL, 1);
++	ib[n++] = BLIT_CNTL_RGBA8;
++	ib[n++] = pkt4(A6XX_SP_2D_DST_FORMAT, 1);
++	ib[n++] = SP_2D_DST_FORMAT_RGBA8;
++	ib[n++] = pkt4(A6XX_RB_2D_UNKNOWN_8C01, 1);
++	ib[n++] = 0;
++	ib[n++] = pkt4(A6XX_SP_PS_2D_SRC_INFO, 5);
++	ib[n++] = SRC_INFO_RGBA8_LINEAR;
++	ib[n++] = w | (h << 15);
++	ib[n++] = (uint32_t)src;
++	ib[n++] = (uint32_t)(src >> 32);
++	ib[n++] = (src_pitch >> 6) << 9;
++	ib[n++] = pkt4(A6XX_RB_2D_DST_INFO, 4);
++	ib[n++] = DST_INFO_RGBA8_LINEAR;
++	ib[n++] = (uint32_t)dst;
++	ib[n++] = (uint32_t)(dst >> 32);
++	ib[n++] = dst_pitch >> 6;
++	ib[n++] = pkt4(A6XX_GRAS_2D_SRC_TL_X, 4);
++	ib[n++] = 0;
++	ib[n++] = (w - 1) << 8;
++	ib[n++] = 0;
++	ib[n++] = (h - 1) << 8;
++	ib[n++] = pkt4(A6XX_GRAS_2D_DST_TL, 2);
++	ib[n++] = 0;
++	ib[n++] = (w - 1) | ((h - 1) << 16);
++	ib[n++] = pkt7(CP_EVENT_WRITE, 1);
++	ib[n++] = EVT_LABEL;
++	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
++	ib[n++] = pkt4(A6XX_RB_DBG_ECO_CNTL, 1);
++	ib[n++] = eco_blit;
++	ib[n++] = pkt7(CP_BLIT, 1);
++	ib[n++] = CP_BLIT_OP_SCALE;
++	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
++	ib[n++] = pkt4(A6XX_RB_DBG_ECO_CNTL, 1);
++	ib[n++] = eco_after;
++	ib[n++] = pkt7(CP_EVENT_WRITE, 4);
++	ib[n++] = EVT_PC_CCU_FLUSH_COLOR_TS;
++	ib[n++] = (uint32_t)junk;
++	ib[n++] = (uint32_t)(junk >> 32);
++	ib[n++] = 0;
++	ib[n++] = pkt7(CP_WAIT_FOR_IDLE, 0);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint64_t ibva = blit_ib_iova + slot * BLIT_IB_SLOT;
++	uint32_t dw = n;
++	fence = sweet_gpu_submit(&ibva, &dw, 1);
++	sweet_gpu_unlock();
++	return fence;
++}
++
++/*
+  * Stage 8 keep-up: called with the self-test passed, GX on, OOB_GPU held.
+  * Clears the boot-slumber OOB like Linux after HFI start, forbids GX collapse
+  * and sets up the address space for client buffers. Leaves OOB_GPU set.
+diff --git a/bsd/dev/sweet_fb.c b/bsd/dev/sweet_fb.c
+--- a/bsd/dev/sweet_fb.c
++++ b/bsd/dev/sweet_fb.c
+@@ -71,6 +71,14 @@
+ int sweet_fb_swapdepth_rt;
+ /* sysctl kern.sweet_surf_rowalign (patch 0309): 64-byte rows for unaligned IOSurface pictures (see SweetSurface.cpp) */
+ int sweet_surf_rowalign;
++/*
++ * sysctl kern.sweet_fb_gpucopy (patch 0310): 1 = under the GPU scanout every frame is copied by the GPU into one of
++ * three framebuffer-owned buffers and the panel scans those, so a swap completes when its copy landed instead of when
++ * the panel latched it. Initial value: boot-arg sweetfb_gpucopy (default 0).
++ */
++int sweet_fb_gpucopy;
++SYSCTL_INT(_kern, OID_AUTO, sweet_fb_gpucopy, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_gpucopy, 0,
++    "GPU scan-out copy under the GPU scanout (0 off, 1 on)");
+ SYSCTL_INT(_kern, OID_AUTO, sweet_surf_rowalign, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_surf_rowalign, 0,
+     "IOSurface rows not 64-aligned: 0 keep, 1 copy client pictures to 64-byte rows, 2 also round kernel surfaces");
+ SYSCTL_INT(_kern, OID_AUTO, sweet_fb_swapdepth, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_swapdepth_rt, 0,
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,6 +53,11 @@
+ extern "C" void sweet_smmu_dump_smr(void);                 /* bsd/dev/sweet_smmu.c, read only */
+ extern "C" void sweet_fb_stats_publish(const char *text);       /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb */
+ extern "C" int sweet_fb_hud;
++extern "C" int sweet_fb_gpucopy;          /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_gpucopy (patch 0310) */
++extern "C" uint64_t sweet_gpu_map_pages(const uint64_t *pa, uint32_t n, uint64_t *taken_out);    /* bsd/dev/sweet_a630.c */
++extern "C" void sweet_gpu_unmap_pages(uint64_t iova, uint32_t n, uint64_t taken);
++extern "C" uint32_t sweet_gpu_blit_iova(uint64_t src, uint32_t src_pitch, uint64_t dst, uint32_t dst_pitch, uint32_t w,
++    uint32_t h);
+ extern "C" int sweet_fb_swapdepth_rt;     /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_swapdepth (patch 0308) */
+ extern "C" uint32_t sweet_gpu_fence_snapshot(void);     /* bsd/dev/sweet_a630.c (0229) */
+ extern "C" bool sweet_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/sweet_a630.c (0240) */
+@@ -130,6 +135,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>    /* 0310 */
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -625,6 +631,21 @@
+ 	 * onto another surface underneath it.
+ 	 */
+ 	uint32_t      fScanoutPin[2];
++	/* 0310: GPU scan-out copy (see gcActive) */
++	struct { IOBufferMemoryDescriptor *mem; uint64_t gpu, gpuTaken; uint32_t mdp, pages; } fGc[3];
++	struct { SweetSurface *s; uint64_t gpu, gpuTaken; uint32_t pages; uint64_t used; } fGcSrc[4];
++	uint64_t      fGcClock, fGcAbs, fGcCopies, fGcDrops, fGcBusy;
++	uint32_t      fGcStride, fGcFence, fGcId;
++	bool          fGcSetupTried, fGcReady;
++	int           fGcShown, fGcQueued, fGcPend;
++	SweetSurface *fGcHeld;
++	bool          gcActive(void);
++	int           gcFree(void);
++	void          gcReset(void);
++	bool          gcSetup(void);
++	uint64_t      gcSrcIova(SweetSurface *s);
++	bool          gcPresent(SweetSurface *s, uint32_t id);
++	void          gcPoll(void);
+ 	bool          scanoutPresent(SweetSurface *s, uint32_t id, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
+ 	    int32_t w, int32_t h);
+ 	uint64_t      fStPrevT, fStLogT;
+@@ -1008,6 +1029,12 @@
+ 				fZc = true;             /* reuse the hold/poll machinery (fZcHeld, zcPoll) */
+ 				fZcOK = true;           /* fEarly/fSwapSync gate; the low pool is not used */
+ 				fDirect = true;
++				{
++					int gc = 0;      /* 0310 */
++					PE_parse_boot_argn("sweetfb_gpucopy", &gc, sizeof(gc));
++					__atomic_store_n(&sweet_fb_gpucopy, gc, __ATOMIC_RELAXED);
++					fGcShown = fGcQueued = fGcPend = -1;
++				}
+ 				IOLog("SWEET FB: sweetfb_scanout=1: the display reads Metal frames itself through the display stream's "
+ 				    "stage-1 tables (%ux%u -> %ux%u, QSEED3), no CPU copy; the hardware is set up at the first Metal frame\n",
+ 				    fLogicalW, fLogicalH, fWidth, fHeight);
+@@ -1177,6 +1204,19 @@
+ 	 * fScanoutMaps[] owns the reference to that surface, so the pointer is borrowed here and must
+ 	 * not be released -- releasing it would drop a reference this path never took.
+ 	 */
++	/* 0310: under the GPU scan-out copy the panel shows one of the framebuffer's own buffers */
++	if (fb->fGcReady && (fb->fGcShown >= 0 || fb->fGcQueued >= 0)) {
++		const int g = fb->fGcShown >= 0 ? fb->fGcShown : fb->fGcQueued;
++		if (fb->fGc[g].mem != NULL) {
++			src = (uintptr_t)fb->fGc[g].mem->getBytesNoCopy();
++			w = fb->fLogicalW;
++			h = fb->fLogicalH;
++			stride = fb->fGcStride;
++			sweet_dma_sync_va((const void *)src, (size_t)stride * h);  /* the GPU wrote it: drop stale lines */
++			borrowed = true;
++			goto copy;
++		}
++	}
+ 	if (fb->fScanoutPin[0] != 0) {
+ 		for (unsigned i = 0; i < SWEET_SCANOUT_MAPS; i++) {
+ 			if (fb->fScanoutMaps[i].s != NULL && fb->fScanoutMaps[i].iova == fb->fScanoutPin[0]) {
+@@ -1396,6 +1436,7 @@
+ 		return;         /* the vsync tick runs the backlight ramp and redraws on power on */
+ 	}
+ 	fb->zcPoll();           /* 0216: also kicked by SwapWait when it saw the latch, so the frame it waited for is released now */
++	fb->gcPoll();           /* 0310: a GPU scan-out copy that has landed is scanned now */
+ 	fb->scanBlitPoll();     /* 0241: a GPU scan-out copy whose fence passed is scanned now */
+ 	fb->latchWatch();       /* 0217: while a frame is queued this timer comes back every 500 us */
+ 	IOLockLock(fb->fLock);
+@@ -1421,6 +1462,12 @@
+ 		IOLockUnlock(fb->fLock);
+ 		return;
+ 	}
++	if (!haveShow && fb->fGcReady && fb->gcActive() && (fb->fGcPend >= 0 || fb->gcFree() < 0)) {
++		/* 0310: no scan-out buffer free (one on the panel, one queued, one being copied): the swap waits */
++		IOLockUnlock(fb->fLock);
++		fb->fSwapTimer->setTimeoutUS(500);
++		return;
++	}
+ 	if (haveShow) {
+ 		/* 0283: a frame that has already waited a swap; the GPU gate below does not apply to it. */
+ 		memcpy(fb->fEarlyRec, fb->fShowRec, SWEET_FB_SWAP_REC_SIZE);
+@@ -1582,7 +1629,7 @@
+ 	    "scancopy=%d scan_copies=%llu scan_copy_us=%u.%02u scan_copy_us_max=%llu scan_gpu=%d scan_gpu_copies=%llu scan_gpu_fallbacks=%llu "
+ 	    "scan_gpu_submit_fails=%llu scan_gpu_late=%llu scan_gpu_wait_us_max=%llu "
+ 	    "scanout_frames=%llu scanout_declines=%llu scanout_latched=%llu "
+-	    "scanout_us=%u.%02u scanout_us_max=%llu\n",
++	    "scanout_us=%u.%02u scanout_us_max=%llu gpucopy=%d gc_copies=%llu gc_drops=%llu gc_busy=%llu\n",
+ 	    mode, hz, fFlushTicks, fHw ? 1 : 0, fFlip ? 1 : 0, smmu, fZcCleanMode == 0 ? "never" : (fZcCleanMode == 1 ? "always" : (fZcCleanMode == 2 ? "auto" : "tracked")),
+ 	    sweet_abs_us(now) / 1000000, winUS / 1000,
+ 	    swaps, SW_F2(PER_S(dSwaps)), coalesced, SW_F2(PER_S(dCoal)),
+@@ -1595,7 +1642,8 @@
+ 	    fScanCopy && !fScanFailed ? 1 : 0, c.scanCopies, SW_F2(scAvg), sweet_abs_us(c.scanCopyMaxAbs),
+ 	    fScanGpu && !fScanGpuOff ? (fScanGpuRest ? 2 : 1) : 0, c.scanGpuCopies, c.scanGpuFallbacks,
+ 	    c.scanGpuSubmitFails, c.scanGpuLate, sweet_abs_us(c.scanGpuWaitMaxAbs),
+-	    c.scFrames, c.scDeclines, c.scLatched, SW_F2(scrAvg), sweet_abs_us(c.scSubmitMaxAbs));
++	    c.scFrames, c.scDeclines, c.scLatched, SW_F2(scrAvg), sweet_abs_us(c.scSubmitMaxAbs),
++	    gcActive() ? (fGcReady ? 1 : 2) : 0, fGcCopies, fGcDrops, fGcBusy);
+ 	#undef PER_S
+ 	/*
+ 	 * Pacing line (patch 0264): one short IOLog line per stats window with the numbers that
+@@ -2266,6 +2314,9 @@
+ 	bool scanPanelOk = true;
+ 	if (fScanout) {
+ 		scanPanelOk = sweet_scanout_panel() == 0;
++		if (scanPanelOk) {
++			gcReset();               /* 0310: no buffer of the copy is on the panel any more */
++		}
+ 	}
+ 	if (!scanPanelOk) {
+ 		IOLog("SWEET FB: display off: the pipe is still on the last frame, holds kept\n");
+@@ -2407,6 +2458,10 @@
+ 			return;
+ 		}
+ 	}
++	if (fGcQueued != -1) {         /* 0310: the queued frame is on the panel now */
++		fGcShown = fGcQueued >= 0 ? fGcQueued : -1;
++		fGcQueued = -1;
++	}
+ 	/* the newest scan is on the panel: everything older is free; if a copied frame
+ 	 * replaced the pooled one, that one is free as well */
+ 	uint32_t keep = fZcFront ? fZcCount - 1 : fZcCount;
+@@ -2676,6 +2731,284 @@
+ }
+ 
+ /*
++ * 0310: GPU scan-out copy (boot-arg sweetfb_gpucopy, sysctl kern.sweet_fb_gpucopy). The panel no longer reads
++ * CoreAnimation's surface: the GPU copies the frame (2D engine, ~1-2 ms for 1290x2796) into one of three buffers that
++ * belong to the framebuffer, the pipe scans that buffer once the copy has landed, and the swap is complete then.
++ * CoreAnimation renders only into two surfaces and reuses the other one as soon as SwapWait answers; with the honest
++ * SwapWait of the plain scanout that meant waiting for the panel's latch, so drawing, GPU work and the wait for the
++ * refresh were strictly in series (34-43 fps while scrolling). Here the wait for the refresh overlaps the next frame.
++ * The GPU runs one ring in order, so the copy reads the surface before any later draw into it. Buffers: one on the
++ * panel (fGcShown), one queued behind it (fGcQueued, -2 = a direct frame), one being copied into (fGcPend); with none
++ * free the next swap waits in swapFired, which holds CoreAnimation to the panel rate.
++ */
++bool
++AppleCLCD::gcActive(void)
++{
++	return fScanout && fScanoutOn && __atomic_load_n(&sweet_fb_gpucopy, __ATOMIC_RELAXED) != 0 &&
++	       !(fGcSetupTried && !fGcReady);
++}
++
++int
++AppleCLCD::gcFree(void)
++{
++	for (int i = 0; i < 3; i++) {
++		if (i != fGcShown && i != fGcQueued && i != fGcPend) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++void
++AppleCLCD::gcReset(void)
++{
++	if (fGcHeld != NULL) {
++		sweet_hold(fGcHeld, false);
++		fGcHeld->release();
++		fGcHeld = NULL;
++	}
++	fGcPend = fGcShown = fGcQueued = -1;
++}
++
++bool
++AppleCLCD::gcSetup(void)
++{
++	if (fGcReady) {
++		return true;
++	}
++	if (fGcSetupTried) {
++		return false;
++	}
++	fGcSetupTried = true;
++	fGcStride = (fLogicalW * 4 + 63) & ~63u;
++	const uint64_t bytes = round_page_64((uint64_t)fGcStride * fLogicalH);
++	const uint32_t n = (uint32_t)(bytes >> 12);
++	uint64_t *pages = n != 0 && n <= 4096 ? (uint64_t *)IOMallocData(n * sizeof(uint64_t)) : NULL;
++	bool ok = pages != NULL;
++	for (int b = 0; b < 3 && ok; b++) {
++		IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes,
++		    PAGE_SIZE);
++		ok = m != NULL && m->prepare() == kIOReturnSuccess;
++		for (uint32_t i = 0; ok && i < n; i++) {
++			IOByteCount seg = 0;
++			const addr64_t pa = m->getPhysicalSegment((IOByteCount)i << 12, &seg, kIOMemoryMapperNone);
++			ok = pa != 0 && (pa & 0xfff) == 0;
++			pages[i] = pa;
++		}
++		if (!ok) {
++			OSSafeReleaseNULL(m);
++			break;
++		}
++		bzero(m->getBytesNoCopy(), bytes);
++		sweet_dma_sync_va(m->getBytesNoCopy(), bytes);  /* black in DRAM until the first copy lands */
++		fGc[b].mem = m;
++		fGc[b].pages = n;
++		fGc[b].mdp = sweet_scanout_map(pages, n);
++		fGc[b].gpu = sweet_gpu_map_pages(pages, n, &fGc[b].gpuTaken);
++		ok = fGc[b].mdp != 0 && fGc[b].gpu != 0;
++	}
++	if (pages != NULL) {
++		IOFreeData(pages, n * sizeof(uint64_t));
++	}
++	if (!ok) {
++		for (int b = 0; b < 3; b++) {
++			if (fGc[b].mdp != 0) {
++				sweet_scanout_unmap(fGc[b].mdp, fGc[b].pages);
++			}
++			if (fGc[b].gpu != 0) {
++				sweet_gpu_unmap_pages(fGc[b].gpu, fGc[b].pages, fGc[b].gpuTaken);
++			}
++			OSSafeReleaseNULL(fGc[b].mem);
++			bzero(&fGc[b], sizeof(fGc[b]));
++		}
++		IOLog("SWEET FB: GPU scan-out copy (0310) could not set up its buffers: plain scanout\n");
++		return false;
++	}
++	gcReset();
++	fGcReady = true;
++	IOLog("SWEET FB: GPU scan-out copy on (0310): 3 buffers of %ux%u (stride %u, %u pages), display %#x/%#x/%#x, "
++	    "GPU %#llx/%#llx/%#llx\n", fLogicalW, fLogicalH, fGcStride, n, fGc[0].mdp, fGc[1].mdp, fGc[2].mdp,
++	    fGc[0].gpu, fGc[1].gpu, fGc[2].gpu);
++	return true;
++}
++
++/* GPU address of S's first byte (its memory mapped page by page, kept in a 4-entry cache), 0 when it cannot be mapped. */
++uint64_t
++AppleCLCD::gcSrcIova(SweetSurface *s)
++{
++	int slot = -1;
++	fGcClock++;
++	for (int i = 0; i < 4; i++) {
++		if (fGcSrc[i].s == s) {
++			fGcSrc[i].used = fGcClock;
++			return fGcSrc[i].gpu;
++		}
++	}
++	for (int i = 0; i < 4; i++) {
++		if (fGcSrc[i].s == NULL) {
++			slot = i;
++			break;
++		}
++		if (fGcSrc[i].s != fGcHeld && (slot < 0 || fGcSrc[i].used < fGcSrc[slot].used)) {
++			slot = i;
++		}
++	}
++	if (slot < 0 || s->memory == NULL || s->wrapped) {
++		return 0;
++	}
++	if (fGcSrc[slot].s != NULL) {
++		sweet_gpu_unmap_pages(fGcSrc[slot].gpu, fGcSrc[slot].pages, fGcSrc[slot].gpuTaken);
++		fGcSrc[slot].s->memory->complete();
++		fGcSrc[slot].s->release();
++		fGcSrc[slot].s = NULL;
++	}
++	const uint64_t len = s->memory->getLength();
++	const uint32_t n = (uint32_t)((len + 4095) >> 12);
++	if (len == 0 || n > 8192 || s->memory->prepare() != kIOReturnSuccess) {
++		return 0;
++	}
++	uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
++	bool ok = pages != NULL;
++	for (uint32_t i = 0; ok && i < n; i++) {
++		IOByteCount seg = 0;
++		const addr64_t pa = s->memory->getPhysicalSegment((IOByteCount)i << 12, &seg, kIOMemoryMapperNone);
++		ok = pa != 0 && (pa & 0xfff) == 0;
++		pages[i] = pa;
++	}
++	uint64_t taken = 0;
++	const uint64_t iova = ok ? sweet_gpu_map_pages(pages, n, &taken) : 0;
++	if (pages != NULL) {
++		IOFreeData(pages, n * sizeof(uint64_t));
++	}
++	if (iova == 0) {
++		s->memory->complete();
++		return 0;
++	}
++	s->retain();
++	fGcSrc[slot].s = s;
++	fGcSrc[slot].gpu = iova;
++	fGcSrc[slot].gpuTaken = taken;
++	fGcSrc[slot].pages = n;
++	fGcSrc[slot].used = fGcClock;
++	IOLog("SWEET FB: GPU copy maps surface %u (%ux%u, %u pages) at GPU %#llx\n", s->id, s->width, s->height, n, iova);
++	return iova;
++}
++
++/* Queue the copy of S (surface ID; the swap is fCurSwapID) into a free buffer. False: not taken (no free buffer, no mapping, no GPU). */
++bool
++AppleCLCD::gcPresent(SweetSurface *s, uint32_t id)
++{
++	if (fGcPend >= 0) {
++		/* the previous copy is still out (a swap that came before swapFired's check): give it up to 8 ms */
++		for (unsigned i = 0; i < 160 && fGcPend >= 0; i++) {
++			gcPoll();
++			if (fGcPend >= 0) {
++				IODelay(50);
++			}
++		}
++		if (fGcPend >= 0) {
++			fGcBusy++;
++			return false;
++		}
++	}
++	const int t = gcFree();
++	if (t < 0) {
++		fGcBusy++;
++		return false;
++	}
++	const uint64_t src = gcSrcIova(s);
++	if (src == 0) {
++		fGcDrops++;
++		return false;
++	}
++	const uint32_t fence = sweet_gpu_blit_iova(src + s->offset, s->bytesPerRow, fGc[t].gpu, fGcStride, fLogicalW, fLogicalH);
++	if (fence == 0) {
++		fGcDrops++;
++		return false;
++	}
++	sweet_hold(s, true);
++	fGcHeld = s;            /* takes the caller's reference (as fZcHeld does), released when the copy landed */
++	fGcPend = t;
++	fGcFence = fence;
++	fGcId = fCurSwapID;     /* the swap this frame completes (id is the surface's) */
++	fGcAbs = mach_absolute_time();
++	fGcCopies++;
++	if (fGcCopies == 1) {
++		IOLog("SWEET FB: first GPU scan-out copy: swap %u, surface %u -> buffer %d, fence %u\n", fGcId, id, t, fence);
++	}
++	if (fSwapTimer != NULL) {
++		fSwapTimer->setTimeoutUS(250);
++	}
++	return true;
++}
++
++/* The pending copy has landed: scan its buffer and complete its swap. Work loop. */
++void
++AppleCLCD::gcPoll(void)
++{
++	if (fGcPend < 0) {
++		return;
++	}
++	const bool landed = sweet_gpu_fence_passed(fGcFence);
++	uint64_t lim;
++	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &lim);
++	const bool late = mach_absolute_time() - fGcAbs > lim;
++	bool shown = false;
++	if (landed) {
++		const int t = fGcPend;
++		struct sweet_scan_frame f;
++		f.iova = fGc[t].mdp;
++		f.stride = fGcStride;
++		f.src_x = 0;
++		f.src_y = 0;
++		f.src_w = fLogicalW;
++		f.src_h = fLogicalH;
++		f.dst_x = (uint32_t)(fPadX < 0 ? 0 : fPadX);
++		f.dst_y = (uint32_t)(fPadY < 0 ? 0 : fPadY);
++		f.dst_w = (uint32_t)((uint64_t)fLogicalW * fScaleXNum / fScaleXDen);
++		f.dst_h = (uint32_t)((uint64_t)fLogicalH * fScaleYNum / fScaleYDen);
++		__atomic_store_n(&fSwapScanID, fGcId, __ATOMIC_RELEASE);
++		if (sweet_scanout_show(&f) == 0) {
++			shown = true;
++			fGcQueued = t;          /* a queued buffer it replaced never latched: free again */
++			fLastFlush = sweet_scanout_flush_bits();
++			fZcFront = false;       /* a direct frame still held is released at this latch */
++			if (struct sweet_fb_trace_rec *tr = sweet_fb_trace_of(fGcId)) {
++				tr->scan = mach_absolute_time();
++			}
++		} else if (!late) {
++			if (fSwapTimer != NULL) {
++				fSwapTimer->setTimeoutUS(250);
++			}
++			return;                 /* the pipe still has a flush pending: try again */
++		}
++	} else if (!late) {
++		if (fSwapTimer != NULL) {
++			fSwapTimer->setTimeoutUS(250);
++		}
++		return;
++	}
++	if (!shown) {
++		fGcDrops++;
++	}
++	const uint32_t id = fGcId;
++	fGcPend = -1;
++	if (fGcHeld != NULL) {
++		sweet_hold(fGcHeld, false);
++		fGcHeld->release();
++		fGcHeld = NULL;
++	}
++	/* the copy is done (or given up): CoreAnimation may draw the next frame while this one waits for the panel */
++	if ((int32_t)(id - __atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE)) > 0) {
++		__atomic_store_n(&fSwapDone, id, __ATOMIC_RELEASE);
++		if (struct sweet_fb_trace_rec *tr = sweet_fb_trace_of(id)) {
++			tr->done = mach_absolute_time();
++		}
++	}
++	latchWatch();
++}
++
++/*
+  * 0268: one frame the pipe takes as it is: one layer showing the whole canvas from a BGRA surface of
+  * exactly that size, display on. True when the pipe has it (the surface is held until a later flush);
+  * else the frame is copied as before.
+@@ -2709,6 +3042,10 @@
+ 	if (fScale == 0 || dstW == 0 || dstH == 0 || dstW > fWidth || dstH > fHeight) {
+ 		return zcDecline(23, "scanout: destination rectangle outside the panel", id);
+ 	}
++	/* 0310: the GPU copies the frame into a framebuffer-owned buffer; the panel never reads CoreAnimation's surface */
++	if (gcActive() && !s->wrapped && gcSetup() && gcPresent(s, id)) {
++		return true;
++	}
+ 	/* Retire completed work and protect the surface before mapping/cache work. */
+ 	zcPoll();
+ 	/*
+@@ -2790,6 +3127,9 @@
+ 	/* 0280: the panel now reads this IOVA; keep it mapped until two newer frames have gone by. */
+ 	fScanoutPin[1] = fScanoutPin[0];
+ 	fScanoutPin[0] = iova;
++	if (fGcReady) {
++		fGcQueued = -2;         /* 0310: a direct frame is queued: the buffer on the panel goes at its latch */
++	}
+ 	fZcHeld[fZcCount++] = s;        /* keeps the reference sweet_surface_copy gave */
+ 	fZcFront = true;
+ 	fLastFlush = sweet_scanout_flush_bits();        /* the pipe's own flush bits (VIG0/VIG1 + LM0 + CTL, 0272) */

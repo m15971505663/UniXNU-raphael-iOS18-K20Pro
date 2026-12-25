@@ -1,0 +1,173 @@
+surface: 64-byte rows for unaligned IOSurface pictures, switchable at run time (Settings icons)
+
+Chlorophyll's bgmtl refuses a texture whose row is not a multiple of 64 bytes (the Adreno's pitch), so on
+raphael every icon in Settings was missing (one 992-byte-row surface, 209 refusals). kern.sweet_surf_rowalign=1
+copies a single-plane picture made around the creator's memory into kernel memory with 64-byte rows; 2 also
+rounds kernel-allocated rows. Default 0; every unaligned request is logged with its creator.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -750,6 +750,86 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * 0309: the Adreno takes a texture only with a 64-byte row pitch, and Chlorophyll's bgmtl refuses any other
++ * ("texture refused: IOSurface N has 992 bytes a row, which is not a multiple of 64"): such a picture is not
++ * drawn at all (raphael, iOS 18: every icon in Settings). sysctl kern.sweet_surf_rowalign (default 0):
++ *   1  a single-plane picture made around the creator's memory (IOSurfaceWrapClientImage, or create with
++ *      IOSurfaceAddress) with an unaligned row is copied once into kernel memory with 64-byte rows; the
++ *      creator reads the new row and address from the lock result. Later writes to its own buffer are not
++ *      seen (such pictures are final when they are made into surfaces).
++ *   2  also rounds the row of a kernel-allocated single-plane surface that asked for an unaligned one.
++ * Every unaligned request is logged (first 40) with its creator, whatever the setting.
++ */
++extern "C" int sweet_surf_rowalign;     /* bsd/dev/sweet_fb.c */
++
++static bool
++sweet_surface_want_realign(SweetSurface *s, const char *what, int need)
++{
++	if ((s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) == 0 || s->planeCount != 0) {
++		return false;
++	}
++	const int mode = __atomic_load_n(&sweet_surf_rowalign, __ATOMIC_RELAXED);
++	const bool want = mode >= need;
++	static uint32_t told;
++	if (told < 40) {
++		told++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SURF: %s %s: %ux%u fmt 0x%x bpe %u bpr %u not 64-aligned -> %s\n", name, what, s->width,
++		    s->height, s->pixelFormat, s->bytesPerElement, s->bytesPerRow,
++		    want ? "64-byte rows" : "kept (kern.sweet_surf_rowalign)");
++	}
++	return want;
++}
++
++/* 0309: the picture at ADDRESS in TASK (rows of s->bytesPerRow) into new kernel memory with 64-byte rows. */
++static IOReturn
++sweet_surface_aligned_copy(SweetSurface *s, task_t task, uint64_t address)
++{
++	const uint32_t clientRow = s->bytesPerRow;
++	const uint64_t rows = sweet_div_up(s->height, s->elementHeight);
++	const uint64_t rowBytes = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
++	const uint32_t aligned = (clientRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint32_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++	const uint64_t span = (uint64_t)s->offset + (uint64_t)clientRow * rows;
++	const uint64_t alloc = round_page((uint64_t)s->offset + (uint64_t)aligned * rows);
++
++	if (address == 0 || rows == 0 || rowBytes == 0 || rowBytes > clientRow || alloc == 0 ||
++	    alloc > SWEET_SURFACE_MAX_ALLOC || span > SWEET_SURFACE_MAX_ALLOC) {
++		return kIOReturnBadArgument;
++	}
++	if ((uint64_t)OSAddAtomic64((SInt64)alloc, (volatile SInt64 *)&sweet_surface_wired) + alloc > SWEET_SURFACE_WIRED_MAX) {
++		OSAddAtomic64(-(SInt64)alloc, (volatile SInt64 *)&sweet_surface_wired);
++		return kIOReturnNoMemory;
++	}
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, alloc, page_size);
++	IOMemoryDescriptor *src = mem != NULL ? IOMemoryDescriptor::withAddressRange(address, span, kIODirectionOut, task) : NULL;
++	IOReturn r = src != NULL ? src->prepare() : kIOReturnNoMemory;
++	if (r == kIOReturnSuccess) {
++		uint8_t *dst = (uint8_t *)mem->getBytesNoCopy();
++		bzero(dst, alloc);
++		for (uint64_t y = 0; y < rows; y++) {
++			if (src->readBytes(s->offset + y * clientRow, dst + s->offset + y * aligned, rowBytes) != rowBytes) {
++				r = kIOReturnVMError;
++				break;
++			}
++		}
++		src->complete();
++	}
++	OSSafeReleaseNULL(src);
++	if (r != kIOReturnSuccess) {
++		OSSafeReleaseNULL(mem);
++		OSAddAtomic64(-(SInt64)alloc, (volatile SInt64 *)&sweet_surface_wired);
++		return r;
++	}
++	s->memory = mem;                /* freed by SweetSurface::free, which gives allocSize back to sweet_surface_wired */
++	s->mapCache = kIOMapDefaultCache;
++	s->bytesPerRow = aligned;
++	s->allocSize = (uint32_t)alloc;
++	return kIOReturnSuccess;
++}
++
+ /* Per-client mapping of one surface. */
+ class SweetSurfaceRef : public OSObject {
+ 	OSDeclareDefaultStructors(SweetSurfaceRef);
+@@ -1575,7 +1655,24 @@
+ 	 * surface and releasing any unmapped the views of the others).
+ 	 */
+ 	OSNumber *client_address = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
+-	if (ret == kIOReturnSuccess && client_address != NULL) {
++	bool realigned = false;
++	if (ret == kIOReturnSuccess && client_address != NULL && sweet_surface_want_realign(s, "create around client memory", 1)) {
++		realigned = sweet_surface_aligned_copy(s, fTask, client_address->unsigned64BitValue()) == kIOReturnSuccess;
++		if (realigned && !sweet_surface_publish(s)) {
++			ret = kIOReturnNoResources;
++		}
++	}
++	if (ret == kIOReturnSuccess && client_address == NULL && sweet_surface_want_realign(s, "create", 2)) {
++		uint64_t alloc = round_page((uint64_t)s->offset + (uint64_t)((s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) &
++		    ~(uint32_t)(SWEET_SURFACE_ROW_ALIGN - 1)) * sweet_div_up(s->height, s->elementHeight));
++		if (alloc != 0 && alloc <= SWEET_SURFACE_MAX_ALLOC) {
++			s->bytesPerRow = (s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint32_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++			if (alloc > s->allocSize) {
++				s->allocSize = (uint32_t)alloc;
++			}
++		}
++	}
++	if (ret == kIOReturnSuccess && client_address != NULL && !realigned) {
+ 		uint64_t used = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 		for (uint32_t i = 0; i < s->planeCount; i++) {
+ 			if ((uint64_t)s->planes[i].offset + s->planes[i].size > used) {
+@@ -1931,7 +2028,21 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNoMemory;
+ 	}
+-	IOReturn wret = sweet_surface_use_task_memory(s, fTask, address, size);
++	bool realigned = false;
++	if (selector == kSweetSurfaceWrapClientImage) {
++		s->width = width;
++		s->height = height;
++		s->pixelFormat = format;
++		s->bytesPerElement = (uint16_t)bpe;
++		s->elementWidth = 1;
++		s->elementHeight = 1;
++		s->bytesPerRow = bpr;
++		s->planeCount = 0;
++		if (sweet_surface_want_realign(s, "wrap image", 1)) {
++			realigned = sweet_surface_aligned_copy(s, fTask, address) == kIOReturnSuccess;     /* 0309 */
++		}
++	}
++	IOReturn wret = realigned ? kIOReturnSuccess : sweet_surface_use_task_memory(s, fTask, address, size);
+ 	if (wret != kIOReturnSuccess) {
+ 		s->release();
+ 		return wret;
+@@ -1942,8 +2053,10 @@
+ 	s->bytesPerElement = (uint16_t)bpe;
+ 	s->elementWidth = 1;
+ 	s->elementHeight = 1;
+-	s->bytesPerRow = bpr;
+-	s->allocSize = (uint32_t)size;
++	if (!realigned) {
++		s->bytesPerRow = bpr;
++		s->allocSize = (uint32_t)size;
++	}
+ 	s->planeCount = 0;
+ 	if (!sweet_surface_publish(s)) {
+ 		s->release();
+diff --git a/bsd/dev/sweet_fb.c b/bsd/dev/sweet_fb.c
+--- a/bsd/dev/sweet_fb.c
++++ b/bsd/dev/sweet_fb.c
+@@ -69,6 +69,10 @@
+  * latched (safe only when CoreAnimation renders into three or more surfaces: kern.sweet_fb_trace shows them).
+  */
+ int sweet_fb_swapdepth_rt;
++/* sysctl kern.sweet_surf_rowalign (patch 0309): 64-byte rows for unaligned IOSurface pictures (see SweetSurface.cpp) */
++int sweet_surf_rowalign;
++SYSCTL_INT(_kern, OID_AUTO, sweet_surf_rowalign, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_surf_rowalign, 0,
++    "IOSurface rows not 64-aligned: 0 keep, 1 copy client pictures to 64-byte rows, 2 also round kernel surfaces");
+ SYSCTL_INT(_kern, OID_AUTO, sweet_fb_swapdepth, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_swapdepth_rt, 0,
+     "honest SwapWait depth override (0 boot-arg, 1, 2)");
+ 

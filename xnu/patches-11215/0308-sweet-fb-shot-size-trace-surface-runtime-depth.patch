@@ -1,0 +1,100 @@
+fb: screenshots of the 14 Pro Max canvas, surface ids in the swap trace, SwapWait depth at run time
+
+kern.sweet_fb_shot refused the 1290x2796 canvas (ENOSPC: the buffer was sized for 1280x2560); make room for it.
+kern.sweet_fb_trace gets an 8th column, the layer 0 surface of each swap, to see how many surfaces
+CoreAnimation rotates through. kern.sweet_fb_swapdepth (0 = boot-arg, 1, 2) switches the honest SwapWait
+depth without a reboot, so depth 2 can be tried and undone at once.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,6 +53,7 @@
+ extern "C" void sweet_smmu_dump_smr(void);                 /* bsd/dev/sweet_smmu.c, read only */
+ extern "C" void sweet_fb_stats_publish(const char *text);       /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb */
+ extern "C" int sweet_fb_hud;
++extern "C" int sweet_fb_swapdepth_rt;     /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_swapdepth (patch 0308) */
+ extern "C" uint32_t sweet_gpu_fence_snapshot(void);     /* bsd/dev/sweet_a630.c (0229) */
+ extern "C" bool sweet_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/sweet_a630.c (0240) */
+ extern "C" uint32_t sweet_gpu_blit(uint64_t src_pa, uint32_t src_pitch, uint64_t dst_pa, uint32_t dst_pitch, uint32_t w, uint32_t h);
+@@ -67,6 +68,7 @@
+ struct sweet_fb_trace_rec {
+ 	uint32_t id;
+ 	uint64_t swap, scan, latch, done, wcall, wret;
++	uint32_t sid;           /* 0308: layer 0 surface of the swap */
+ };
+ #define SWEET_FB_TRACE_N 128
+ static uint64_t sweet_abs_us(uint64_t abs);
+@@ -87,7 +89,7 @@
+ 			base = sweet_fb_trace[i].swap;
+ 		}
+ 	}
+-	size_t n = (size_t)snprintf(buf, cap, "id swap_us scan_us latch_us done_us wcall_us wret_us (0 = not seen; relative to the oldest swap)\n");
++	size_t n = (size_t)snprintf(buf, cap, "id swap_us scan_us latch_us done_us wcall_us wret_us sid (0 = not seen; relative to the oldest swap)\n");
+ 	if (base == UINT64_MAX) {
+ 		return n;
+ 	}
+@@ -106,8 +108,8 @@
+ 		}
+ 		last = best->swap;
+ #define REL(t) ((t) ? sweet_abs_us((t) - base) : 0ull)
+-		n += (size_t)snprintf(buf + n, cap - n, "%u %llu %llu %llu %llu %llu %llu\n", best->id, REL(best->swap), REL(best->scan),
+-		    REL(best->latch), REL(best->done), REL(best->wcall), REL(best->wret));
++		n += (size_t)snprintf(buf + n, cap - n, "%u %llu %llu %llu %llu %llu %llu %u\n", best->id, REL(best->swap), REL(best->scan),
++		    REL(best->latch), REL(best->done), REL(best->wcall), REL(best->wret), best->sid);
+ #undef REL
+ 	}
+ 	return n < cap ? n : cap;
+@@ -1708,6 +1710,7 @@
+ 		bzero(tr, sizeof(*tr));
+ 		tr->id = get32(rec, 0x50);
+ 		tr->swap = mach_absolute_time();
++		tr->sid = (get32(rec, 0x104) & 1u) ? get32(rec, 0x54) : 0;
+ 	}
+ 	SweetSurface *oldShow[4] = {};
+ 	if (fLatePresent && fDirty) {
+@@ -2453,7 +2456,13 @@
+ 	if ((int32_t)(done - id) >= 0) {
+ 		return true;
+ 	}
+-	if (fSwapDepth >= 2) {
++	/* 0308: sysctl kern.sweet_fb_swapdepth (1 or 2) overrides sweetfb_swapdepth while it is set; 0 = the boot-arg */
++	uint32_t depth = fSwapDepth;
++	const int rt = __atomic_load_n(&sweet_fb_swapdepth_rt, __ATOMIC_RELAXED);
++	if (rt == 1 || rt == 2) {
++		depth = (uint32_t)rt;
++	}
++	if (depth >= 2) {
+ 		uint32_t scan = __atomic_load_n(&fSwapScanID, __ATOMIC_ACQUIRE);
+ 		uint32_t prev = __atomic_load_n(&fSwapPrevScan, __ATOMIC_ACQUIRE);
+ 		return scan == id && (int32_t)(done - prev) >= 0;
+diff --git a/bsd/dev/sweet_fb.c b/bsd/dev/sweet_fb.c
+--- a/bsd/dev/sweet_fb.c
++++ b/bsd/dev/sweet_fb.c
+@@ -64,6 +64,15 @@
+     "Poco F1 on-screen performance HUD (0 off, 1 on); needs the copy scan-out path");
+ 
+ /*
++ * sysctl kern.sweet_fb_swapdepth (patch 0308): the honest SwapWait depth at run time, for A/B tests without a reboot.
++ * 0 = sweetfb_swapdepth from the boot-args; 1 = SwapWait(N) waits until N latched; 2 = until N is queued and N-1
++ * latched (safe only when CoreAnimation renders into three or more surfaces: kern.sweet_fb_trace shows them).
++ */
++int sweet_fb_swapdepth_rt;
++SYSCTL_INT(_kern, OID_AUTO, sweet_fb_swapdepth, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_swapdepth_rt, 0,
++    "honest SwapWait depth override (0 boot-arg, 1, 2)");
++
++/*
+  * sysctl kern.sweet_fb_shot (patch 0224): a screenshot of what the panel scans now, for testing over SSH
+  * (tools/sweetnet/sweetshot). Root only. 16-byte header, little endian: 'SHOT' (0x544f4853), width, height,
+  * bytes per row (width * 4); then BGRA rows. kern.sweet_fb_shot_scale (2..8, default 3) keeps every n-th pixel
+@@ -75,8 +84,9 @@
+ SYSCTL_UINT(_kern, OID_AUTO, sweet_fb_shot_scale, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_shot_scale, 0,
+     "Poco F1 screenshot downscale (kern.sweet_fb_shot), 2..8");
+ 
+-#define SWEET_FB_SHOT_MAXW 1280
+-#define SWEET_FB_SHOT_MAXH 2560
++/* 0308: room for the 1290 x 2796 canvas (iPhone 14 Pro Max points at 3x on raphael) */
++#define SWEET_FB_SHOT_MAXW 1536
++#define SWEET_FB_SHOT_MAXH 3072
+ 
+ static int sweet_fb_shot_sysctl SYSCTL_HANDLER_ARGS
+ {
