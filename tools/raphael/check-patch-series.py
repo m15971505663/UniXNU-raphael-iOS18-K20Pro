@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-DEFAULT_FILES = ("bsd/dev/sweet_spmi.c", "iokit/Kernel/arm/SweetFramebuffer.cpp")
+DEFAULT_FILES = ("bsd/dev/sweet_spmi.c", "bsd/dev/sweet_reboot.c", "iokit/Kernel/arm/SweetFramebuffer.cpp")
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

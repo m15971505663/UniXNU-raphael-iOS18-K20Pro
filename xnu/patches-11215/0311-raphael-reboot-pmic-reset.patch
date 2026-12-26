@@ -1,0 +1,144 @@
+raphael: PM8150 PON reset config + writable PON range for reboot to fastboot
+
+On raphael (SM8150), kern.sweet_reboot_mode=bootloader followed by a reboot came back
+to the boot partition instead of landing in fastboot. Two gaps from the beryllium path:
+
+-- 0262's raphael SPMI allowlist admitted only the RTC alarm data 0x6140-0x6143 for
+   writes and never allowed reading the PM8150 PON block (peripheral 0x08), so
+   sr_pon_ready stayed false and the PON_SOFT_RB_SPARE reboot reason (0x88f) was
+   never stored. 0311 adds PON 0x08 to the raphael read list and 0x85a/0x85b/0x88f
+   (one byte) to the write list.
+
+-- sweet_reboot_restart() dropped PS_HOLD without asking the PMIC for a warm reset.
+   Downstream msm-poweroff + qpnp-power-on first programs PS_HOLD_RST_CTL/CTL2
+   (type 1 warm reset for bootloader/recovery, 7 hard reset otherwise) and only then
+   writes the PON spare reason and IMEM restart_reason. 0311 mirrors that sequence
+   on raphael, so the PMIC reset keeps the reason/IMEM the bootloader reads.
+
+diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
+index d593d9c..0bf1d69 100644
+--- a/bsd/dev/sweet_reboot.c
++++ b/bsd/dev/sweet_reboot.c
+@@ -25,6 +25,13 @@
+  * bergamota: IMEM restart_reason = 0x42455247 ('BERG') and PON reason 0, so ABL
+  * boots the boot partition and our shim enters its own fastboot (Bergamota fastboot).
+  *
++ * raphael (0311): like downstream msm-poweroff + qpnp-power-on, configure the PM8150 PON
++ * reset type through PS_HOLD_RST_CTL/CTL2 before writing the reason and dropping PS_HOLD:
++ * type 1 (warm reset) for bootloader/recovery, 7 (hard reset) for a normal reboot. Dropping
++ * PS_HOLD with the power-on default hard reset lost the IMEM restart_reason, so a plain
++ * PS_HOLD reset always came back to the boot partition; the warm reset keeps PON/IMEM as ABL
++ * reads them. PON 0x85a/0x85b/0x88f are allowed by 0262/0311 (sweet_spmi.c).
++ *
+  * Control: boot-arg sweetreboot=bootloader|recovery|bergamota|normal (default normal),
+  * overridden for the next reboot by the root-only sysctl
+  * kern.sweet_reboot_mode (string; "fastboot" is accepted for "bootloader").
+@@ -65,6 +72,12 @@ extern int sweet_ufs_flush_final(void);      /* bsd/dev/sweet_ufs.c: SYNCHRONIZE
+ #define SR_MAGIC_NORMAL     0u
+ #define SR_MAGIC_RECOVERY   0x1u           /* pm8998.dtsi mode-recovery */
+ #define SR_MAGIC_BOOTLOADER 0x2u           /* pm8998.dtsi mode-bootloader */
++#define SR_PON_RST_CTL      0x085au        /* PM8150 PS_HOLD_RST_CTL (qpnp-power-on: base + 0x5a) */
++#define SR_PON_RST_CTL2     0x085bu        /* PM8150 PS_HOLD_RST_CTL2 (base + 0x5b) */
++#define SR_PON_RST_EN       0x80u          /* CTL2 bit 7: PS_HOLD reset enable */
++#define SR_PON_OFF_MASK     0x0fu          /* CTL bits 3:0: power-off type */
++#define SR_POFF_WARM        0x01u          /* PON_POWER_OFF_TYPE_WARM_RESET */
++#define SR_POFF_HARD        0x07u          /* PON_POWER_OFF_TYPE_HARD_RESET */
+ 
+ enum { SR_NORMAL = 0, SR_BOOTLOADER = 1, SR_RECOVERY = 2, SR_BERGAMOTA = 3 };
+ 
+@@ -168,6 +181,45 @@ sweet_reboot_init(void)
+ 	    sr_imem ? "mapped" : "NOT mapped", sr_pon_ready ? "ready" : "unavailable");
+ }
+ 
++/*
++ * 0311: qpnp_pon_reset_config() of drivers/input/misc/qpnp-power-on.c on the PM8150 GEN2
++ * primary PON (SID 0, base 0x800): clear RESET_EN (CTL2 bit 7), program the power-off type
++ * in CTL bits 3:0, then set RESET_EN. A warm reset resets the SoC but keeps the PMIC/PON
++ * state (and the IMEM restart_reason) that ABL reads to pick fastboot/recovery.
++ */
++static void
++sr_pon_reset_config(unsigned type)
++{
++	uint8_t ctl = 0, ctl2 = 0;
++
++	if (!sr_pon_ready) {
++		printf("SWEET REBOOT: PON reset type not configured (PON not writable)\n");
++		return;
++	}
++	if (sweet_spmi_read(SR_PON_SID, SR_PON_RST_CTL2, &ctl2) != 0 ||
++	    sweet_spmi_read(SR_PON_SID, SR_PON_RST_CTL, &ctl) != 0) {
++		printf("SWEET REBOOT: PON reset control read failed, type not configured\n");
++		return;
++	}
++	ctl2 &= (uint8_t)~SR_PON_RST_EN;
++	if (sweet_spmi_write(SR_PON_SID, SR_PON_RST_CTL2, &ctl2, 1) != 0) {
++		printf("SWEET REBOOT: PON reset control disable failed\n");
++		return;
++	}
++	delay(500);                             /* 10 sleep-clock cycles plus tolerance */
++	ctl = (uint8_t)((ctl & ~SR_PON_OFF_MASK) | (type & SR_PON_OFF_MASK));
++	if (sweet_spmi_write(SR_PON_SID, SR_PON_RST_CTL, &ctl, 1) != 0) {
++		printf("SWEET REBOOT: PON reset type %#x write failed\n", type);
++		return;
++	}
++	ctl2 |= SR_PON_RST_EN;
++	if (sweet_spmi_write(SR_PON_SID, SR_PON_RST_CTL2, &ctl2, 1) != 0) {
++		printf("SWEET REBOOT: PON reset control enable failed\n");
++		return;
++	}
++	printf("SWEET REBOOT: PM8150 PON reset type %#x configured\n", type);
++}
++
+ /*
+  * qcom-pon.c qcom_pon_reboot_mode_write(): regmap_update_bits(base + 0x8f,
+  * GENMASK(7, shift), magic << shift) through a read-modify-write.
+@@ -236,6 +288,9 @@ sweet_reboot_restart(int panic_restart)
+ 	}
+ 	sweet_spmi_atomic();
+ 	printf("SWEET REBOOT: resetting, mode %s%s\n", sr_name(mode), panic_restart || sr_in_panic ? " (panic)" : "");
++	if (sweet_board_raphael()) {
++		sr_pon_reset_config(mode == SR_BOOTLOADER || mode == SR_RECOVERY ? SR_POFF_WARM : SR_POFF_HARD);
++	}
+ 	/* bergamota: PON reason 0 (normal) so ABL boots the boot partition, where our shim lives. */
+ 	sr_pon_set_reason(mode == SR_BOOTLOADER ? SR_MAGIC_BOOTLOADER :
+ 	    mode == SR_RECOVERY ? SR_MAGIC_RECOVERY : SR_MAGIC_NORMAL);
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 2f0b945..e267706 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -161,11 +161,11 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (sweet_rtc_*) */
+ 	} else if (sweet_board_raphael()) {
+ 		/*
+-		 * raphael (0262), status registers only (no FG SRAM / MEM_IF access): PM8150 (SID 0) RTC 0x60 and its alarm
+-		 * 0x61; PM8150B (SID 2) SMB5 charger CHGR 0x10, DCDC 0x11, BATIF 0x12, USBIN 0x13, TYPEC 0x15, MISC 0x16 and
+-		 * FG gen4 BATT_SOC 0x40 / BATT_INFO 0x41.
++		 * raphael (0262), status registers only (no FG SRAM / MEM_IF access): PM8150 (SID 0) PON 0x08 (reset control /
++		 * reboot reason, sweet_reboot.c), RTC 0x60 and its alarm 0x61; PM8150B (SID 2) SMB5 charger CHGR 0x10,
++		 * DCDC 0x11, BATIF 0x12, USBIN 0x13, TYPEC 0x15, MISC 0x16 and FG gen4 BATT_SOC 0x40 / BATT_INFO 0x41.
+ 		 */
+-		allowed = (sid == 0 && (peripheral == 0x60 || peripheral == 0x61)) ||
++		allowed = (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61)) ||
+ 		    (sid == 2 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 || peripheral == 0x13 ||
+ 		    peripheral == 0x15 || peripheral == 0x16 || peripheral == 0x40 || peripheral == 0x41));
+ 	} else {
+@@ -237,8 +237,17 @@ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+ 	if (sweet_board_raphael()) {
+-		/* 0262: only the PM8150 RTC alarm data 0x6140-0x6143 (the wall-clock offset, sweet_rtc_set) */
+-		return sid == 0 && len >= 1 && len <= 2 && addr >= 0x6140u && addr + len <= 0x6144u;
++		/*
++		 * 0262/0311: PM8150 RTC alarm data 0x6140-0x6143 (wall-clock offset, sweet_rtc_set), and the PON
++		 * reset controls 0x85a/0x85b + reboot reason spare 0x88f (sweet_reboot.c, msm-poweroff + qpnp-power-on).
++		 */
++		if (sid != 0 || len < 1 || len > 2) {
++			return false;
++		}
++		if (addr >= 0x6140u && addr + len <= 0x6144u) {
++			return true;
++		}
++		return len == 1 && (addr == 0x85au || addr == 0x85bu || addr == 0x88fu);
+ 	}
+ 	if (!sweet_board_beryllium() || len < 1 || len > 2) {
+ 		return false;
