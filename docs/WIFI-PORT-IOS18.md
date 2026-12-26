@@ -289,3 +289,59 @@ of forking `stat` per path; the old loop had burned about 1:06 CPU in earlyfix, 
 Cold-boot tested: after deliberately restoring the iconscache dirs to `nobody:000`, the fresh boot
 logged `fixed shared ...` and all home-screen icons loaded again.  A rootfs rebuild must merge
 this earlyfix change (and the Wi-Fi static helper call) back into the rootfs postprocess template.
+
+## 2026-12-26 optimization pass: stable join, DHCP, Settings Wi-Fi state and toggle
+
+Four kernel fixes were needed after wifid was allowed to start from launchd (the earlier
+`_LimitLoadToDeviceTree` filter on `com.apple.wifid` kept it out on raphael; the device-tree
+limit was removed in the rootfs `launchd.plist` and `com.apple.wifid.plist` so Settings can
+talk to `wifid`):
+
+1. **Stale authentication response during association wait** (run `51902141183`, kernel
+   `76cca4ac…`): a repeated authentication response could overwrite `radio->answer` while
+   `station_join()` was waiting for the association response, so a successful status-0
+   association was reported as `ASSOCIATION REFUSES (status 0), 0 bytes of elements` and
+   `ECONNREFUSED (61)`. `management_received()` now accepts an authentication response only
+   while `radio->reached < AUTH` and an association response only while
+   `radio->reached == AUTH`.
+2. **wifid power/join feedback loop** (run `51905828330`, kernel `51d8b0a9…`): `wifid`
+   answers a power-changed event by setting POWER on; the station layer posted a fresh event
+   even when already on and queued the standing join on every request. That made a tight
+   loop that left and re-joined the network (`ESHUTDOWN 58` on the re-join) and burned CPU.
+   `hakios_sta_ask_power()` is now a no-op for an unchanged state, the standing join is not
+   re-queued when already joined, and `station_join()` is idempotent for the same network.
+3. **iOS 18 scan request size and soft power switch** (run `51909776095`, kernel `defa3dd4…`):
+   - `wifid` sends a 5528-byte scan request while the iOS 16 structure is 5456 bytes;
+     `set_scan()` now accepts `req_len >= sizeof(struct apple80211_scan_request)` and copies
+     the known prefix, so the Settings Wi-Fi panel scans neighbouring networks.
+   - Toggling Wi-Fi off in Settings tore the interface down and up again; the re-join completed
+     at 802.11 but data frames (DHCP/ARP) did not pass. `boundary_power()` now keeps the
+     firmware association across the switch and only changes the software power state
+     (`radio->powered`; `boundary_state()` reports IDLE while off, `lx_station_send()` refuses
+     frames while off). Turning it back on resumes DHCP on the live association.
+4. **Link state on soft toggle** (run `51912759601`, commit `13140ca`, kernel `c983af72…`):
+   `boundary_power()` calls `lx_os_net_link(on ? 1 : 0)` so configd drops the IPv4 address and
+   default route while off (fallback to `ue0`) and re-runs DHCP when turned back on.
+
+Result on the release RAM image (`boot-opt4-release.img`, sha256 `3f8d285e…`, kernel
+`c983af72…`, ADT `3f89931e…` unchanged):
+- `THE NETWORK OF THE FILE IS JOINED` once, zero leave/re-join events; auth/assoc response
+  accepted (247 bytes).
+- Real DHCP lease (12h lease, router/DNS option = 192.168.5.1) on en0; default route and
+  `State:/Network/Global/IPv4` primary interface = en0; `CFNetwork` HTTP GET to
+  `http://www.baidu.com/` returns 200 (and again after a Settings Wi-Fi off/on cycle).
+- Settings: Wi-Fi toggle On, connected network with check/lock/signal and IP configuration
+  detail (Automatic / IP / subnet / router), nearby network list populated by scan; toggle
+  Off shows Off and removes the en0 address/route (ue0 fallback), toggle On re-acquires DHCP.
+- Rootfs notes: configd auto-created the Wi-Fi service (IPv4 DHCP) and it was moved first in
+  `preferences.plist` ServiceOrder; `sweetdhcp` (IPConfiguration `setservice en0 DHCP`) and
+  `sweet-wifinet.sh` (wait for real DHCP lease) are kept in the rootfs as helpers. The old
+  static `192.168.5.222` fallback script is backed up on the phone under
+  `/private/var/tmp/opt4-backup/sweet-wifinet.sh.static`.
+- Known limitation: switching Wi-Fi off is a software switch (firmware association is kept
+  to avoid the broken tear-down/re-join path); frames and the netstack link are down and the
+  route is removed, but the radio still remains associated (extra idle power). True radio
+  power-off/rejoin still needs a driver rebuild-path fix.
+- Not verified: 5 GHz join, WPA3/SAE, hidden/non-ASCII SSIDs, reconnection after sleep,
+  throughput, coexistence with cellular. The Settings main-page row shows the Wi-Fi arrow
+  without an SSID text (panel and detail page show it correctly).

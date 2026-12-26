@@ -631,3 +631,16 @@ print('mismatched hunks:', bad)
 - 历史基线：`ios16-reference/validation-20261112/boot-0271-recovery.img`（0271 单管，已上机验证可显示）；不是当前构建。
 - 文档：`docs/FORK-SCAN-AND-BUGS.md`、`docs/HANDOVER-GPU-SCANOUT.md`（本文）
 - CI：`.github/workflows/xnu.yml`
+
+## 2026-12-26 optimization pass: gpucopy candidate and touch polling
+
+- Final RAM candidate `刷机/20261226-opt4/boot-opt4-release.img` (kernel `c983af72…`,
+  bootargs `sweetfb_swapsync=0 sweetfb_gpucopy=1 sweettouchms=4` + original Wi-Fi args):
+  `kern.sweet_fb` reports `gpucopy=1`, `gc_copies` grows, `gc_drops=0`, `gc_busy=0`,
+  `swapsync=0`, `swap_wait_timeouts=0`, `scanout_declines=0`; swipes increase `gc_copies`
+  and the GPU governor boosts to level 3/427 MHz (`boost_level=3`). No eye test yet; the
+  persistent `boot` remains `boot-0311-swapsync1.img` until the user confirms the seam is
+  gone and the feel is acceptable.
+- Touch: GT9886 driver now boots with `poll=4ms i2c-half=5us irq-hint=0`
+  (`SWEET TOUCH: selected ...`) and 0 report errors; hardware finger feel is still to be
+  tested by the user (synthetic `sweettouch` bypasses the hardware polling path).
