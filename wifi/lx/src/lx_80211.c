@@ -1782,6 +1782,11 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		lx_tell("lx: a network without WPA2 and a passphrase is asked for: that is not built\n");
 		return (ENOTSUP);
 	}
+	if (radio->joined && radio->want_length == name_length && memcmp(radio->want, name, name_length) == 0 &&
+	    (what->security == HAKIOS_STA_WPA3_SAE) == (radio->sae != 0)) {
+		lx_tell("lx: the network asked for is already joined\n");
+		return (0);
+	}
 	if (radio->sta != NULL) {
 		station_leave(radio);
 		lx_tell("lx: the network joined before is left\n");

@@ -117,7 +117,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
 			lck_mtx_lock(&sta_lock);
-			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
+			if (error == 0 && power_on && !was_joined && standing.ssid_length != 0 && !asked_join) {
 				asked_join_what = standing;
 				asked_join = true;
 			}
@@ -237,6 +237,16 @@ hakios_sta_ask_power(bool on)
 	if (sta_ops == NULL) {
 		lck_mtx_unlock(&sta_lock);
 		return ENXIO;
+	}
+	/*
+	 * Asking for the power state it is already in does nothing and, above all,
+	 * posts no power-changed event. wifid answers that event by asking for
+	 * power on again; emitting it for an unchanged state made a tight loop
+	 * that also re-queued a join (and so left/rejoined the network) per pass.
+	 */
+	if (sta_on == on) {
+		lck_mtx_unlock(&sta_lock);
+		return 0;
 	}
 	sta_on = on;
 	asked_power = true;
