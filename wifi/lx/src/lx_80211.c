@@ -2192,7 +2192,12 @@ boundary_power(bool on)
 	if (on && radio->vif == NULL) {
 		return (station_up(radio));
 	}
-	radio->powered = on;
+	if (radio->powered != on) {
+		radio->powered = on;
+		/* Tell configd/netstack the link is down/up so it removes the
+		 * IPv4/routes while off and asks DHCP again when turned back on. */
+		lx_os_net_link(on ? 1 : 0);
+	}
 	return (0);
 }
 
