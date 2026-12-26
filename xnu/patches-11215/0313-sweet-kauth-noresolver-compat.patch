@@ -1,0 +1,94 @@
+diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
+index b7984ff..f6b37ae 100644
+--- a/bsd/kern/kern_credential.c
++++ b/bsd/kern/kern_credential.c
+@@ -2468,6 +2468,73 @@ kauth_cred_guid2ntsid(guid_t *guidp, ntsid_t *sidp)
+  *		EINVAL				Unknown source identity type
+  */
+ #if CONFIG_EXT_RESOLVER
++/*
++ * 0313: when CONFIG_EXT_RESOLVER is compiled in but no external identity
++ * resolver has registered (e.g. Sweet iOS has no memberd/opendirectoryd),
++ * answer the same numeric UID/GID <-> compatibility GUID translations as a
++ * CONFIG_EXT_RESOLVER==0 kernel, instead of letting every cache miss sleep
++ * hz/2 (500 ms) in kauth_resolver_submit().
++ */
++static int
++sweet_kauth_compat_lookup(int from, int to, void *src, void *dst)
++{
++	static const uuid_t _user_compat_prefix = {0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00};
++	static const uuid_t _group_compat_prefix = {0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x00};
++#define SWEET_COMPAT_PREFIX_LEN (sizeof(uuid_t) - sizeof(id_t))
++
++	assert(from != to);
++
++	switch (from) {
++	case KI_VALID_UID: {
++		id_t uid = htonl(*(id_t *)src);
++
++		if (to == KI_VALID_GUID) {
++			uint8_t *uu = dst;
++			memcpy(uu, _user_compat_prefix, sizeof(_user_compat_prefix));
++			memcpy(&uu[SWEET_COMPAT_PREFIX_LEN], &uid, sizeof(uid));
++			return 0;
++		}
++		break;
++	}
++	case KI_VALID_GID: {
++		id_t gid = htonl(*(id_t *)src);
++
++		if (to == KI_VALID_GUID) {
++			uint8_t *uu = dst;
++			memcpy(uu, _group_compat_prefix, sizeof(_group_compat_prefix));
++			memcpy(&uu[SWEET_COMPAT_PREFIX_LEN], &gid, sizeof(gid));
++			return 0;
++		}
++		break;
++	}
++	case KI_VALID_GUID: {
++		const uint8_t *uu = src;
++
++		if (to == KI_VALID_UID) {
++			if (memcmp(uu, _user_compat_prefix, SWEET_COMPAT_PREFIX_LEN) == 0) {
++				id_t uid;
++				memcpy(&uid, &uu[SWEET_COMPAT_PREFIX_LEN], sizeof(uid));
++				*(id_t *)dst = ntohl(uid);
++				return 0;
++			}
++		} else if (to == KI_VALID_GID) {
++			if (memcmp(uu, _group_compat_prefix, SWEET_COMPAT_PREFIX_LEN) == 0) {
++				id_t gid;
++				memcpy(&gid, &uu[SWEET_COMPAT_PREFIX_LEN], sizeof(gid));
++				*(id_t *)dst = ntohl(gid);
++				return 0;
++			}
++		}
++		break;
++	}
++	default:
++		/* NOT IMPLEMENTED */
++		break;
++	}
++	return ENOENT;
++#undef SWEET_COMPAT_PREFIX_LEN
++}
++
+ static int
+ kauth_cred_cache_lookup(int from, int to, void *src, void *dst)
+ {
+@@ -2612,6 +2679,15 @@ kauth_cred_cache_lookup(int from, int to, void *src, void *dst)
+ 		}
+ 	}
+ 
++	/*
++	 * 0313: no identity resolver registered -> use the built-in
++	 * compatibility translations immediately instead of sleeping in
++	 * kauth_resolver_submit(). This is the normal case on Sweet iOS.
++	 */
++	if (kauth_resolver_identity == 0) {
++		return sweet_kauth_compat_lookup(from, to, src, dst);
++	}
++
+ 	/*
+ 	 * We failed to find a cache entry; call the resolver.
+ 	 *
