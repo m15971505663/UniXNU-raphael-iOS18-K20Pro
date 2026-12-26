@@ -271,5 +271,21 @@ usable without freezing the UI.  After the persistent boot: `kern.sweet_fb` repo
 `swap_wait_timeouts=0`, `scanout_declines=0`, `copy_frames=1`; scrolling frame rate is roughly
 23–53 fps during gestures; Wi-Fi still reports `step=255`, `lookups=43`, `geoblock=0`, with en0
 192.168.5.222/24 via 192.168.5.1.  `sweetfb_tearwait=1` alone still showed partial frames
-(`swapsync=0`), and `sweetfb_gpucopy=1` (0310) remains untested.  See
+(`swapsync=0`); `sweetfb_gpucopy=1` (0310) was tried at run time (`gc_copies>0`,
+`gc_drops=0`, `gc_busy=0`) but is not enabled (no proven speed-up or eye-confirmed seam test).
+See
 `调试记录/2026-12-26-display-seam/结论.md` and `刷机/20261226-display-seam/NOTES.md`.
+
+Rootfs follow-up (same day): `/usr/local/libexec/sweet-earlyfix.sh` must also repair
+`/private/var/containers/Shared/SystemGroup` (and `Shared/AppGroup`) directories left
+`nobody(4294967294):000` by containermanagerd.  In particular when
+`systemgroup.com.apple.lsd.iconscache/Library` and `Library/Caches` are mode 000,
+`iconservicesagent` cannot write the icon cache and every home-screen icon shows a grey placeholder
+grid after reboot (20 Shared/SystemGroup containers, 40 directories, were affected, also causing
+EACCES retry noise from mobilegestaltcache/installcoordinationd/etc).  The live rootfs runs
+earlyfix v3 (copy in `刷机/20261226-display-seam/sweet-earlyfix.sh`): repair those shared-group
+paths first (chown root:wheel, dirs 0777 / files 0666), recheck for 30 s, then run the original
+Data container repair loop.  Cold-boot tested: after deliberately restoring the iconscache dirs to
+`nobody:000`, the fresh boot logged `fixed shared ...` and all home-screen icons loaded again.
+A rootfs rebuild must merge this earlyfix change (and the Wi-Fi static helper call) back into the
+rootfs postprocess template.
