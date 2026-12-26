@@ -283,9 +283,9 @@ Rootfs follow-up (same day): `/usr/local/libexec/sweet-earlyfix.sh` must also re
 `iconservicesagent` cannot write the icon cache and every home-screen icon shows a grey placeholder
 grid after reboot (20 Shared/SystemGroup containers, 40 directories, were affected, also causing
 EACCES retry noise from mobilegestaltcache/installcoordinationd/etc).  The live rootfs runs
-earlyfix v3 (copy in `刷机/20261226-display-seam/sweet-earlyfix.sh`): repair those shared-group
-paths first (chown root:wheel, dirs 0777 / files 0666), recheck for 30 s, then run the original
-Data container repair loop.  Cold-boot tested: after deliberately restoring the iconscache dirs to
-`nobody:000`, the fresh boot logged `fixed shared ...` and all home-screen icons loaded again.
-A rootfs rebuild must merge this earlyfix change (and the Wi-Fi static helper call) back into the
-rootfs postprocess template.
+earlyfix v4 (copy in `刷机/20261226-display-seam/sweet-earlyfix.sh`): repair those shared-group
+paths first and the Data containers with `/var/jb/usr/bin/find` (`-uid 4294967294/65534`) instead
+of forking `stat` per path; the old loop had burned about 1:06 CPU in earlyfix, v4 about 0.12 s.
+Cold-boot tested: after deliberately restoring the iconscache dirs to `nobody:000`, the fresh boot
+logged `fixed shared ...` and all home-screen icons loaded again.  A rootfs rebuild must merge
+this earlyfix change (and the Wi-Fi static helper call) back into the rootfs postprocess template.
