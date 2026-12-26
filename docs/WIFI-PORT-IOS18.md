@@ -258,3 +258,18 @@ WPA2-PSK AP:
   CFNetwork 200; `sweetreboot fastboot` still lands in fastboot in 6 s and `fastboot reboot` brings
   the Wi-Fi network back.  The original `preferences.plist`/`NetworkInterfaces.plist` were restored
   (backup on the phone in `/private/var/tmp/sc-backup-20261226/`).
+
+## 2026-12-26 follow-up: display seam fix updates the persistent boot image
+
+The persistent boot image was later replaced by `boot-0311-swapsync1.img` (sha256
+`e3cdd9cb74100c2c2b2f61d3559b769b261625880be689e10bbe3403ee4932d9`): same 0311 kernel (`17ce9a94…`),
+same ADT and same Wi-Fi arguments as `boot-0311-wifi-final.img` (`4d0cc683…`), plus
+**`sweetfb_swapsync=1`**.  That argument fixes the horizontal scrolling seam on iOS 18.
+CoreAnimation ignores the +0x18 in-use hold, so `swapsync=0` (the 0271 default in scanout mode) lets
+CA draw into the surface the panel is scanning; patch 0306 (`2a499ab`) made the honest latch wait
+usable without freezing the UI.  After the persistent boot: `kern.sweet_fb` reports `swapsync=1`,
+`swap_wait_timeouts=0`, `scanout_declines=0`, `copy_frames=1`; scrolling frame rate is roughly
+23–53 fps during gestures; Wi-Fi still reports `step=255`, `lookups=43`, `geoblock=0`, with en0
+192.168.5.222/24 via 192.168.5.1.  `sweetfb_tearwait=1` alone still showed partial frames
+(`swapsync=0`), and `sweetfb_gpucopy=1` (0310) remains untested.  See
+`调试记录/2026-12-26-display-seam/结论.md` and `刷机/20261226-display-seam/NOTES.md`.

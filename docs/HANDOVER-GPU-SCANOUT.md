@@ -3,6 +3,14 @@
 > 目标：iOS 的合成结果由 DPU **直接扫描**，CPU 不再拷贝 10.9 MB/帧。
 > 结论：**直扫已跑通（单 VIG0）**；DCS `0x51` 背光写入已实机确认。60 fps 稳态、动态黑块和唤醒仍未达标，
 > 双 pipe 乒乓已写但默认关闭。未解决项见 §7。
+>
+> **2026-12-26 更新（iOS 18 日常 boot）**：设置/列表滑动时“会往下走的水平接缝/闪烁”已定位为启动参数缺少
+> **`sweetfb_swapsync=1`**。`0271` 为性能在 scanout 模式默认关掉了诚实 SwapWait，但 `0306`（commit `2a499ab`）
+> 确认 iOS 18 的 CoreAnimation 忽略 +0x18 in-use hold，`swapsync=0` 时 CA 会继续往面板正在扫描的 surface 上画。
+> 持久 boot 参数追加 `sweetfb_swapsync=1` 后用户肉眼确认接缝消失；当前启动镜像
+> `刷机/20261226-display-seam/boot-0311-swapsync1.img`（sha256 `e3cdd9cb…`，内核 `17ce9a94…` 不变）。
+> 单独 `sweetfb_tearwait=1` 仍会出残帧，非根因；`sweetfb_gpucopy=1`（0310）尚未验证。代价是滑动约 23–53fps
+> （诚实等 latch）。详见 `调试记录/2026-12-26-display-seam/结论.md`。
 
 ---
 
