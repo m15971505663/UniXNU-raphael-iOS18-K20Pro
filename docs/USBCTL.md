@@ -67,3 +67,11 @@ python3 tools/raphael/phonectl.py poweroff      # 關機（fastboot 模式下小
   （arm64 路徑，smc 組語另外替換）；`phonectl.py` 對一個講同樣協定的假手機（狀態、bootloader、poweroff、錯誤金鑰不回應、等待逾時）。
 - **未測試**：真正的 xnu-11215 編譯（macOS CI）、手機上的實際行為。特別是 SM8150 的 TrustZone 對 PSCI SYSTEM_OFF 的反應
   只能在實機上確認；如果它沒有關機，log 會印 `PSCI SYSTEM_OFF returned`，然後跟以前一樣停住。
+
+## 2026-12-26：raphael 的 fastboot 重啟已實測（patch 0311）
+
+0311 讓 raphael 的 `sp_write_allowed` 放行 PM8150 PON（讀 0x08；寫 0x85a/0x85b/0x88f），並在
+`sweet_reboot_restart()` 先按 `qpnp-power-on` 配置 PS_HOLD reset 類型（bootloader/recovery 用 warm
+reset，normal 用 hard reset）再寫 PON spare / IMEM reason。實測 `sysctl -w kern.sweet_reboot_mode=bootloader`
++ `sweetreboot fastboot` 6–7 秒進入 fastboot；帶 `sweetreboot=bootloader` 的鏡像在 panic 時走同一條路。
+`kern.bootargs` 未帶 `sweetctl=` 時，上面的 USB UDP 控制監聽器仍未開啟，這部分沒有在這次驗證。

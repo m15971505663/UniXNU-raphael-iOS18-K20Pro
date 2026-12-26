@@ -199,3 +199,31 @@ expected sizes (8 MiB × 3, 256 KiB). The pool was the problem: `kmem_alloc_cont
 alone placed it at physical `0x155858000` (5.7 GiB), and `mpss_storage_prepare()` refuses anything above
 `UINT32_MAX - RMTFS_BYTES`. `max_pnum` — the page-number ceiling that check is about — is now passed
 explicitly, which is what keeps it below 4 GiB.
+
+## Stage C — 2026-12-26 results on raphael
+
+The phone's own `/usr/local/share/firmware/wifi/` (from the modem/FSG/NV backups, with
+`firmware-5.bin` and `0-rmtfs-ram` generated as above) was pushed on 2026-12-26.  Kernel run
+`51874452136` (commit `90f476c`, including patch 0311) was booted with:
+
+- `wifi=1 wifi_bdf=bd_f11cn.bin wifi_loud=1 wifi_delay=90` — all steps 6–15 passed,
+  `kern.sweet_wifi_step=255`, `kern.sweet_wifi_firmware_lookups=42`, radio up 102.6 s after the
+  kernel began (90 s of that was the log delay), `lx_start` returned 0 and the DSP stayed on.
+- `wifi_scan=1` (with `wifi_delay=45`): 41 channels scanned in 3215 ms, 11 APs heard (8 at 2.4 GHz,
+  3 at 5 GHz; strongest -51 dBm, weakest -84 dBm; 0 open, 5 without a name).  Scan details with
+  SSIDs/BSSIDs stay only in the local debug log, not in this repository.
+- `wifi=1 wifi_bdf=bd_f11cn.bin` alone (the current persistent `boot` image): SSH back ~27 s after
+  boot, radio up 13.3 s after the kernel began, `kern.sweet_wifi_step=255`,
+  `kern.sweet_wifi_firmware_lookups=42`, `en0` active.  Settings' main page now shows the Wi-Fi row
+  enabled (not greyed), and the log has `HAKIOS IO80211: IO80211Interface/AppleWiFi/AppleWLANDriver/
+  IO80211SkywalkInterface published`.
+
+Not yet verified: joining a real network/DHCP/DNS/browsing (needs a test credential in
+`/usr/local/share/firmware/wifi/network` or UI input), the contents/toggle of the Wi-Fi pane
+(`prefs:root=WIFI` style deep links did not navigate; hardware touch is still unverified), and
+reconnect/throughput/coexistence tests.
+
+Patch 0311 also fixed `kern.sweet_reboot_mode=bootloader` on raphael (PM8150 PON read/write range +
+PS_HOLD_RESET warm/hard reset config in `sweet_reboot.c`); `sweetreboot fastboot` from iOS now lands
+in fastboot in 6–7 s, so subsequent test images can be iterated with `fastboot boot` without key
+combinations.  Raw evidence for this run is under `调试记录/2026-12-26-wifi/` (outside the repo).
