@@ -1056,12 +1056,15 @@ step_rpmh(void)
 	return true;
 }
 
+static LCK_MTX_DECLARE(rpmh_lock, &wifi_lock_group);
+#include "hakios.raphael-rpmh.h"
+
 static bool
-wifi_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned count)
+wifi_rpmh_write_unlocked(const uint32_t *addresses, const uint32_t *values, unsigned count)
 {
 	uint32_t irq, done = 0;
 	vm_offset_t tcs;
-	if (count == 0 || count > 16) return false;
+	if (count == 0 || count > 16 || raphael_rpmh_faulted) return false;
 	uint32_t all = (1u << count) - 1;
 	need(&rsc);
 	/* shortcut: step-mode only uses TCS1; serialize with camera before enabling a concurrent full driver. */
@@ -1096,6 +1099,17 @@ wifi_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned coun
 	wr(rsc.base + RSC_TCS(0), irq);
 	return done != 0;
 }
+
+static bool
+wifi_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned count)
+{
+	lck_mtx_lock(&rpmh_lock);
+	bool ok = wifi_rpmh_write_unlocked(addresses, values, count);
+	lck_mtx_unlock(&rpmh_lock);
+	return ok;
+}
+
+#include "hakios.raphael-bt-rpmh.h"
 
 /* Native pil_modem proxy votes: CX/MSS TURBO and the crystal oscillator. */
 static bool
@@ -4185,18 +4199,20 @@ icnss_power(bool on)
 			icnss_rail_address[i] = entry->address;
 		}
 	}
+	lck_mtx_lock(&rpmh_lock);
 	for (unsigned n = 0; n < 5; n++) {
 		unsigned i = on ? n : 4 - n;
 		uint32_t base = icnss_rail_address[i];
 		if (on) {
-			addresses[count] = base; values[count++] = millivolts[i];
+			addresses[count] = base; values[count++] = raphael_bt_shared_mv(names[i], millivolts[i], raphael_bt_power_mask);
 			addresses[count] = base + 8; values[count++] = i == 3 ? 7 : 4; /* L10C HPM; native defaults for the other rails. */
 		}
-		addresses[count] = base + 4; values[count++] = on ? 1 : 0;
+		addresses[count] = base + 4; values[count++] = raphael_bt_shared_enable(names[i], on ? 1 : 0, raphael_bt_power_mask);
 		printf("wifi: ICNSS %s %s, %u mV\n", names[i], on ? "on" : "off", millivolts[i]);
 	}
 	icnss_rails_touched = true;
-	bool done = wifi_rpmh_write(addresses, values, count);
+	bool done = wifi_rpmh_write_unlocked(addresses, values, count);
+	lck_mtx_unlock(&rpmh_lock);
 	if (!on && done) icnss_rails_touched = false;
 	if (on && done) {
 		/* WCN3998 unlocks CoreSight registers during bring-up; QDSS must remain clocked. */

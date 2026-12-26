@@ -1,0 +1,37 @@
+raphael: register the raphael Bluetooth driver and start it from bsd_init
+
+The 0314 stage script installs bsd/dev/hakios.raphael-bt.c and its
+platform/power/RPMh headers plus bsd/sys/hakios.raphael-bt.h; this patch
+registers the source with the SWEET kernel build and calls raphael_bt_init()
+right after sweet_usbctl_init().
+
+Nothing runs unless boot-arg raphael_bt=N (or btr=N) is given (0/absent does
+nothing; steps 1..9; raphael_bt_wait=S; btprep=1 to program the SE3 clock and
+GPIO43-46 in the kernel instead of the old hackios loader).
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -134,3 +134,4 @@
+ bsd/dev/beryllium_wlan.c		standard
+ bsd/dev/beryllium_bt_hci.c		standard
++bsd/dev/hakios.raphael-bt.c		standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -148,5 +148,6 @@
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
+ #include <sys/hakios.input.h>           /* for hakios_wifi_init() */
+ #include <sys/sweet_geoblock.h>         /* for sweet_geoblock_init() */
+ #include <sys/sweet_usbctl.h>           /* for sweet_usbctl_init() */
++#include <sys/hakios.raphael-bt.h>      /* for raphael_bt_init() */
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+@@ -1053,6 +1053,7 @@
+ 		devfs_kernel_mount(mounthere);
+ 		hakios_wifi_init();             /* boot-arg wifi=1: the phone's Wi-Fi (bsd/dev/hakios.wifi.c) */
+ 		sweet_geoblock_init();         /* mainland-China IP filter, geoblock=0 turns it off (bsd/dev/sweet_geoblock.c) */
+ 		sweet_usbctl_init();           /* power off on halt; sweetctl=<key>: reboot/fastboot/off over USB (bsd/dev/sweet_usbctl.c) */
++		raphael_bt_init();             /* boot-arg raphael_bt=N: raphael WCN3990 Bluetooth (bsd/dev/hakios.raphael-bt.c) */
+ 	}
+ #endif /* DEVFS */

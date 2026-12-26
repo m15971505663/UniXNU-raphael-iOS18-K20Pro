@@ -89,7 +89,10 @@ BOARDS = {
         chosen_extra=[
             ('mac-address-wifi0', bytes([0x02, 0x00, 0x5e, 0x77, 0xe0, 0x02])),
             ('mac-address-bluetooth0', bytes([0x02, 0x00, 0x5e, 0x77, 0xb0, 0x02])),
-        ]),
+        ],
+        # /arm-io/bluetooth for bluetoothd (same MAC as /chosen/mac-address-bluetooth0)
+        bluetooth=True,
+        bt_mac=bytes([0x02, 0x00, 0x5e, 0x77, 0xb0, 0x02])),
 }
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -150,11 +153,11 @@ def parse_lowpool(text):
     return base, size
 
 
-def bluetooth_node(ph):
+def bluetooth_node(ph, mac=BT_MAC):
     """Stock D22AP: /arm-io/uart1/bluetooth (compatible bluetooth,n88). bluetoothd finds it by
     IOServiceNameMatching("bluetooth") and reads local-mac-address, transport-encoding and
-    transport-speed from the registry entry; BlueTool does the same. Our transport is the
-    kernel control socket com.apple.uart.bluetooth (bsd/dev/beryllium_bt_hci.c).
+    transport-speed from the registry entry; BlueTool does the same. The transport is the
+    kernel's Bluetooth HCI kernel control (beryllium_bt_hci.c or raphael H4 kctl).
     transport-encoding 3 = H4BC, the stock iPhone X value and the path the BT_HCI_TRANSPORT
     override (H4BC:POSIX:com.apple.uart.bluetooth,3000000) selects anyway; 1 = plain H4.
     No function-* properties: they are consumed by the AppleBluetooth BTReset kext, which this
@@ -164,7 +167,7 @@ def bluetooth_node(ph):
         ph(),
         ('device_type', cstr('bluetooth')),
         ('compatible', cstr('bluetooth,wcn3990')),
-        ('local-mac-address', BT_MAC),
+        ('local-mac-address', mac),
         ('transport-encoding', u32(3)),
         ('transport-speed', u32(3000000)),
         ('vendor-id', u32(0x05ac)),
@@ -291,7 +294,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
         ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
-    ], [gic] + ([bluetooth_node(ph)] if b.get('bluetooth') and not qemu else []) + [
+    ], [gic] + ([bluetooth_node(ph, b.get('bt_mac', BT_MAC))] if b.get('bluetooth') and not qemu else []) + [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
