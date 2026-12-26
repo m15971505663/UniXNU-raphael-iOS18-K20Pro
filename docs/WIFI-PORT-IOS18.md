@@ -227,3 +227,34 @@ Patch 0311 also fixed `kern.sweet_reboot_mode=bootloader` on raphael (PM8150 PON
 PS_HOLD_RESET warm/hard reset config in `sweet_reboot.c`); `sweetreboot fastboot` from iOS now lands
 in fastboot in 6–7 s, so subsequent test images can be iterated with `fastboot boot` without key
 combinations.  Raw evidence for this run is under `调试记录/2026-12-26-wifi/` (outside the repo).
+
+### Real network test (later on 2026-12-26)
+
+With the phone's network file (`/usr/local/share/firmware/wifi/network`, private) and a real 2.4 GHz
+WPA2-PSK AP:
+
+- `wifi=1 wifi_bdf=bd_f11cn.bin wifi_sae=0 geoblock=0` joins successfully (auth, association,
+  4-way handshake in ~37 ms, `THE NETWORK IS JOINED`, ~12–16 s after radio up).  The default
+  `wifi_sae=1` cannot join this WPA2-only AP: the driver asks for SAE AKM and the AP's RSNE does
+  not offer it (join result 45).
+- After a default route via the Wi-Fi gateway and DNS, `getent` resolves and a CFNetwork HTTP GET
+  to `http://www.baidu.com/` returns 200 (the same networking stack apps use).
+- configd still does not run DHCP on en0.  Tried: no explicit Wi-Fi service; an explicit
+  Ethernet-type service; an explicit IEEE80211/AirPort service; and patch 0312 (leave en0 without
+  `HiddenConfiguration` when no `NetworkConfigurationOverrides` template is supplied).  configd
+  either ignores en0 or removes its service.  The final image keeps 0311 and uses a rootfs helper
+  `/usr/local/libexec/sweet-wifinet.sh`, started in the background by `sweet-earlyfix.sh`, which
+  leaves a real IPv4 address alone when configd provides one, otherwise configures
+  `192.168.5.222/24`, default via `192.168.5.1`, `/etc/resolv.conf`, and re-asserts the Wi-Fi default
+  route for four minutes while configd starts.
+- 5 GHz AP (`-5G`, channel 48, about -79/-80 dBm) failed twice: once association/auth passed but
+  key installation timed out (`-60`, after 3 s); once the association response was parsed as
+  `status 0 / station 0 / 0 bytes of elements`.  The scan and authentication path work on 5 GHz
+  (hardware supports 802.11ac), so this is left as a driver/weak-signal issue; the phone is a 4G
+  cellular device, which is unrelated to 5 GHz Wi-Fi.
+- Final `boot` image: `boot-0311-wifi-final.img` (sha256 `4d0cc683…`), arguments `wifi=1
+  wifi_bdf=bd_f11cn.bin wifi_sae=0 geoblock=0 wifi_mac=20:f4:78:0f:a5:e5`.  After persistent
+  reboot: `step=255`, `lookups=43`, `geoblock=0`, en0 192.168.5.222/24, default via Wi-Fi gateway,
+  CFNetwork 200; `sweetreboot fastboot` still lands in fastboot in 6 s and `fastboot reboot` brings
+  the Wi-Fi network back.  The original `preferences.plist`/`NetworkInterfaces.plist` were restored
+  (backup on the phone in `/private/var/tmp/sc-backup-20261226/`).
