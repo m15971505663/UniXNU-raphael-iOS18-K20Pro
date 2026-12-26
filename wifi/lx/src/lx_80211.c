@@ -78,6 +78,7 @@ struct lx_radio {
 	struct ieee80211_hw hw;
 	const struct ieee80211_ops *ops;
 	bool registered;
+	bool powered;				/* the station is powered (Settings' Wi-Fi switch) */
 	bool kept;				/* the channels' flags and powers as the driver set them have been put by */
 	int applying;				/* a regulatory domain is being applied to the channels right now */
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
@@ -980,6 +981,7 @@ station_up(struct lx_radio *radio)
 	int ret;
 
 	if (radio->vif != NULL) {
+		radio->powered = true;
 		return (0);
 	}
 	if (is_zero_ether_addr(hw->wiphy->perm_addr)) {
@@ -1016,6 +1018,7 @@ station_up(struct lx_radio *radio)
 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
 		if (ret == 0) {
 			radio->vif = vif;
+			radio->powered = true;
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
@@ -2164,7 +2167,7 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 {
 	struct lx_radio *radio = the_radio;
 
-	if (radio == NULL || !radio->joined) {
+	if (radio == NULL || !radio->joined || !radio->powered) {
 		return (ENETDOWN);
 	}
 	return (ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
@@ -2180,14 +2183,16 @@ boundary_power(bool on)
 	if (radio == NULL || !radio->registered) {
 		return (ENXIO);
 	}
-	if (on) {
+	/*
+	 * Keep the firmware association across Settings' Wi-Fi off/on switch. Tearing the
+	 * interface down and up again makes the next 802.11 join succeed but data frames no
+	 * longer pass (DHCP/ARP get no answer); the software power state hides the network,
+	 * and turning it back on resumes DHCP on the live association.
+	 */
+	if (on && radio->vif == NULL) {
 		return (station_up(radio));
 	}
-	if (radio->sta != NULL) {
-		station_leave(radio);
-		lx_tell("lx: the network is left\n");
-	}
-	station_down(radio);
+	radio->powered = on;
 	return (0);
 }
 
@@ -2285,8 +2290,8 @@ boundary_state(struct hakios_sta_state *state)
 		return;
 	}
 	lx_os_lock();
-	state->phase = radio->joined ? HAKIOS_STA_JOINED : radio->joining ? HAKIOS_STA_JOINING : radio->scan == 1 ?
-	    HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
+	state->phase = !radio->powered ? HAKIOS_STA_IDLE : radio->joined ? HAKIOS_STA_JOINED : radio->joining ?
+	    HAKIOS_STA_JOINING : radio->scan == 1 ? HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
 	state->last_error = radio->last_error;
 	if ((radio->joined || radio->joining) && radio->target.found) {
 		memcpy(state->bss.bssid, radio->target.address, ETH_ALEN);

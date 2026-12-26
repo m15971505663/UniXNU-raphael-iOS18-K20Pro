@@ -505,7 +505,12 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	/*
+	 * iOS 18's wifid hands in a larger request than the iOS 16 structure here
+	 * (5528 vs 5456 bytes); the fields we read are at the same offsets, so take
+	 * the prefix we know instead of refusing the scan with EINVAL.
+	 */
+	if (request->req_len < sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
