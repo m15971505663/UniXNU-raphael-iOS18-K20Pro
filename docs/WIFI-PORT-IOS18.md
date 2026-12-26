@@ -345,3 +345,18 @@ Result on the release RAM image (`boot-opt4-release.img`, sha256 `3f8d285e…`, 
 - Not verified: 5 GHz join, WPA3/SAE, hidden/non-ASCII SSIDs, reconnection after sleep,
   throughput, coexistence with cellular. The Settings main-page row shows the Wi-Fi arrow
   without an SSID text (panel and detail page show it correctly).
+
+### Persistent flash update (2026-12-26 evening)
+
+After the user observed that a normal reboot returned to the old persistent `boot` image
+(`boot-0311-swapsync1.img`, RAM boots are temporary) and that the new rootfs made `wifid`
+loop on the old kernel (65 min CPU, `swap_wait_timeouts=3`, visual glitches), the user
+explicitly authorized flashing the release image. `fastboot flash boot` wrote
+`boot-opt4-release.img` (`3f8d285e…`, kernel `c983af72…`); a normal persistent reboot then
+verified the new bootargs (`sweetfb_swapsync=0 sweetfb_gpucopy=1 sweettouchms=4`),
+association once / no leave, real DHCP lease on en0, default route and Global primary en0,
+`cfhttp` HTTP 200, and low wifid/configd CPU (no crash loop). After the flash configd
+regenerated the Wi-Fi service UUID; its service was moved first in `preferences.plist`
+ServiceOrder and the persistent reboot re-verified en0 as primary. Old
+`boot-0311-swapsync1.img` remains available for rollback; the user still has to eye-test
+the gpucopy seam and hardware touch feel.

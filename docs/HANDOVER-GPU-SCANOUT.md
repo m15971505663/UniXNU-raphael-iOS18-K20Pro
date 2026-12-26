@@ -644,3 +644,13 @@ print('mismatched hunks:', bad)
 - Touch: GT9886 driver now boots with `poll=4ms i2c-half=5us irq-hint=0`
   (`SWEET TOUCH: selected ...`) and 0 report errors; hardware finger feel is still to be
   tested by the user (synthetic `sweettouch` bypasses the hardware polling path).
+
+### Persistent flash update (2026-12-26 evening)
+
+The user authorized flashing the release RAM candidate: `boot` now contains
+`boot-opt4-release.img` (`3f8d285e…`, kernel `c983af72…`), not the old
+`boot-0311-swapsync1.img`. A normal reboot verified `sweetfb_swapsync=0
+sweetfb_gpucopy=1 sweettouchms=4`; after the screen woke, `kern.sweet_fb` reported
+`gpucopy=1`, `gc_copies` growing, `gc_drops=0`, `swapsync=0`, `swap_wait_timeouts=0`,
+`scanout_declines=0`, and GPU boost level 3 / 427 MHz. Eye confirmation of the seam and
+hardware touch feel is still pending; the old sync boot image is kept for rollback.
