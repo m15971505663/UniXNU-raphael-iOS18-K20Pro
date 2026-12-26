@@ -866,6 +866,13 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	if (radio->sae && ieee80211_is_robust_mgmt_frame(skb) &&
 	    lx_wpa_mgmt(&radio->wpa, f, length, !!(IEEE80211_SKB_RXCB(skb)->flag & RX_FLAG_DECRYPTED))) return;
 	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+		/*
+		 * Accept an authentication response only while authenticating. The access
+		 * point may repeat it; a late copy arriving during the association wait would
+		 * otherwise overwrite radio->answer (with ANSWER_AUTHENTICATED and status 0)
+		 * and the join would report "association refused" with 0 bytes of elements.
+		 */
+		if (radio->reached >= IEEE80211_STA_AUTH) return;
 		if (radio->sae) {
 			if (f[24] != 3 || f[25] || length - 26 > sizeof(radio->auth_frame)) return;
 			lx_os_lock();
@@ -875,6 +882,8 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 		status = f[28] | f[29] << 8;
 		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
+		/* Likewise, only while the association request is outstanding. */
+		if (radio->reached != IEEE80211_STA_AUTH) return;
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
 		lx_os_lock();
