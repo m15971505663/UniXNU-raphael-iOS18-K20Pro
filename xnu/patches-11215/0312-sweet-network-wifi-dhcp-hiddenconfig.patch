@@ -1,0 +1,36 @@
+sweet network: do not mark the Wi-Fi interface Apple-preconfigured without overrides
+
+SweetNetwork.cpp marks every published IOKit interface HiddenConfiguration=true, which
+SystemConfiguration reads as _SCNetworkInterfaceIsApplePreconfigured.  Only ue0 has a
+NetworkConfigurationOverrides template (manual IPv4/DNS); en0 is published with NULL
+ip/mask/router/DNS, so configd treats it as a preconfigured interface with no template:
+on the phone it opened the interface, deleted the 192.0.0.2-5 link-local probes and
+removed the Wi-Fi service from preferences.plist without ever starting DHCP.
+
+Set HiddenConfiguration only when a full override set was supplied.  en0 is then an
+ordinary built-in interface and configd can use its service / run DHCP; ue0 is unchanged.
+
+diff --git a/iokit/Kernel/arm/SweetNetwork.cpp b/iokit/Kernel/arm/SweetNetwork.cpp
+index 2f423a6..21e5817 100644
+--- a/iokit/Kernel/arm/SweetNetwork.cpp
++++ b/iokit/Kernel/arm/SweetNetwork.cpp
+@@ -260,7 +260,18 @@ sweet_net_publish(const char *bsd_name, const char *prefix, unsigned unit,
+ 	intf->setProperty("BSD Name", bsd_name);
+ 	intf->setProperty("IOInterfaceNamePrefix", prefix);
+ 	intf->setProperty("IOInterfaceUnit", (unsigned long long)unit, 32);
+-	intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
++	/*
++	 * HiddenConfiguration makes SystemConfiguration treat an interface as
++	 * "Apple pre-configured" and expect a complete NetworkConfigurationOverrides
++	 * template.  Only ue0 has one (from sweet_net_set_overrides): en0 is published
++	 * with no overrides, so marking it pre-configured made configd ignore its
++	 * Wi-Fi/Ethernet service (it deleted its link-local addresses and removed the
++	 * service without starting DHCP).  Publish it as an ordinary built-in
++	 * interface instead, so the normal service/DHCP path applies to it.
++	 */
++	if (ip != NULL && mask != NULL && router != NULL && dns1 != NULL && dns2 != NULL) {
++		intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
++	}
+ 	intf->setProperty("IO80211InterfaceRole", "Infrastructure");
+ 	intf->setProperty("IOInterfaceName", bsd_name);
+ 	sweet_net_set_overrides(intf, ip, mask, router, dns1, dns2);
