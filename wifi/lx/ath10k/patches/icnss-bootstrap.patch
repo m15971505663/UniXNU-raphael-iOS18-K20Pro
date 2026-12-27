@@ -72,3 +72,20 @@
 +
 +	if (lx_os_option("wifi_no_txbf"))
 +		return 0;
+--- a/ath10k/mac.c
++++ b/ath10k/mac.c
+@@ -2253,6 +2253,14 @@
+ 		arg->peer_flags |= ar->wmi.peer_flags->need_gtk_2_way;
+ 	}
+ 
++	/* lx custom stack has no cfg80211 BSS database: optional PTK 4-way flag */
++	{
++		extern unsigned lx_os_option(const char *name);
++
++		if (lx_os_option("wifi_ptk4way"))
++			arg->peer_flags |= ar->wmi.peer_flags->need_ptk_4_way;
++	}
++
+ 	if (sta->mfp &&
+ 	    test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
+ 		     ar->running_fw->fw_file.fw_features)) {
