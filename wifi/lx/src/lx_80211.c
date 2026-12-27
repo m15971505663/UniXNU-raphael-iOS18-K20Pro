@@ -197,6 +197,7 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		if (hw->wiphy->bands[band] != NULL) {
+			hw->wiphy->bands[band]->band = (enum nl80211_band)band;
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
 			    band);
 		}
@@ -1337,7 +1338,7 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 	if ((e = element(elements, length, 50)) != NULL) {
 		rates |= rates_of(band, e + 2, e[1], &basic);
 	}
-	sta->deflink.supp_rates[band->band] = rates;
+	sta->deflink.supp_rates[radio->channel->def.chan->band] = rates;
 	conf->basic_rates = basic;
 	sta->wme = conf->qos = vendor_element(elements, length, wmm) != NULL;
 	sta->deflink.bandwidth = radio->width == 80 ? IEEE80211_STA_RX_BW_80 : radio->width == 40 ? IEEE80211_STA_RX_BW_40 :
