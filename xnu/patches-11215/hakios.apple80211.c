@@ -178,6 +178,25 @@ struct apple80211_assoc {
 	uint8_t rest[0x250 - 0x88];
 };
 
+/*
+ * ASSOCIATE (20) as iOS 18.7.8 sends it: 900 bytes, with 32-bit auth fields and the
+ * network at offset 0x10 (the 24A446 656-byte layout has the same 0x10-byte prefix).
+ * Using the legacy 0x0c layout here reads auth_upper as ssid_length and key_version as
+ * key_length; a Settings password Join becomes EINVAL (22) before the station sees it.
+ * Only the prefix through the 64-byte key (0x8c bytes) is needed; the rest is ignored.
+ */
+struct apple80211_assoc_modern {
+	uint32_t version;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
+} __attribute__((packed));
+
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 #define AUTH_WPA3_SAE           0x1000u
@@ -195,6 +214,10 @@ struct apple80211_link_changed {
 
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc_modern) == 0x8c && offsetof(struct apple80211_assoc_modern, ssid_length) == 0x10 &&
+    offsetof(struct apple80211_assoc_modern, bssid) == 0x34 && offsetof(struct apple80211_assoc_modern, key_length) == 0x40 &&
+    offsetof(struct apple80211_assoc_modern, key_cipher) == 0x44 && offsetof(struct apple80211_assoc_modern, key) == 0x4c,
+    "the association request prefix as iOS 18.7.8 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as iOS 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
@@ -636,40 +659,72 @@ out:
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_assoc *asked;
+	uint8_t *asked;
+	size_t asked_size;
 	struct hakios_sta_join *what;
+	uint32_t version, ssid_length, key_length, key_cipher, join_auth_lower, join_auth_upper;
+	uint8_t ssid[32], bssid[6], key[64];
 	int error;
 
-	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
+	if (request->req_len == sizeof(struct apple80211_assoc)) {
+		asked_size = sizeof(struct apple80211_assoc);
+	} else if (request->req_len >= sizeof(struct apple80211_assoc_modern)) {
+		asked_size = sizeof(struct apple80211_assoc_modern);
+	} else {
 		return EINVAL;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+	asked = kalloc_data(asked_size, Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, asked_size)) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
+	if (asked_size == sizeof(struct apple80211_assoc)) {
+		const struct apple80211_assoc *a = (const void *)asked;
+
+		version = a->version;
+		join_auth_lower = a->auth_lower;
+		join_auth_upper = a->auth_upper;
+		ssid_length = a->ssid_length;
+		key_length = a->key_length;
+		key_cipher = a->key_cipher;
+		memcpy(ssid, a->ssid, sizeof(ssid));
+		memcpy(bssid, a->bssid, sizeof(bssid));
+		memcpy(key, a->key, sizeof(key));
+	} else {
+		const struct apple80211_assoc_modern *a = (const void *)asked;
+
+		version = a->version;
+		join_auth_lower = a->auth_lower;
+		join_auth_upper = a->auth_upper;
+		ssid_length = a->ssid_length;
+		key_length = a->key_length;
+		key_cipher = a->key_cipher;
+		memcpy(ssid, a->ssid, sizeof(ssid));
+		memcpy(bssid, a->bssid, sizeof(bssid));
+		memcpy(key, a->key, sizeof(key));
+	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+	snprintf(said, said_size, " (a join: layout %u bytes v%u, a name of %u bytes, %s access point, authentication %#x/%#x, "
+	    "a key of %u bytes of kind %u)", request->req_len, version, ssid_length, bssid[0] | bssid[1] | bssid[2] | bssid[3] |
+	    bssid[4] | bssid[5] ? "a given" : "any", join_auth_lower, join_auth_upper, key_length, key_cipher);
+	if (ssid_length == 0 || ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	what->ssid_length = (uint8_t)ssid_length;
+	memcpy(what->ssid, ssid, ssid_length);
+	memcpy(what->bssid, bssid, sizeof(what->bssid));
+	if (key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
-		what->security = asked->auth_upper & AUTH_WPA3_SAE ? HAKIOS_STA_WPA3_SAE : HAKIOS_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
-		if (asked->auth_upper & AUTH_WPA3_SAE) { error = EINVAL; goto out; }
+	} else if (key_cipher == CIPHER_PASSPHRASE && key_length >= 8 && key_length <= 63) {
+		what->security = join_auth_upper & AUTH_WPA3_SAE ? HAKIOS_STA_WPA3_SAE : HAKIOS_STA_WPA2_PSK;
+		what->passphrase_length = (uint8_t)key_length;
+		memcpy(what->passphrase, key, key_length);
+	} else if (key_cipher == CIPHER_PMK && key_length == sizeof(what->pmk)) {
+		if (join_auth_upper & AUTH_WPA3_SAE) { error = EINVAL; goto out; }
 		what->security = HAKIOS_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+		memcpy(what->pmk, key, sizeof(what->pmk));
 	} else {
 		error = EINVAL;
 		goto out;
@@ -680,14 +735,16 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	error = hakios_sta_ask_join(what);
 	if (error == 0) {
 		lck_mtx_lock(&apple80211_lock);
-		auth_lower = asked->auth_lower;
-		auth_upper = asked->auth_upper;
+		auth_lower = (uint16_t)join_auth_lower;
+		auth_upper = (uint16_t)join_auth_upper;
 		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
+	memset_s(ssid, sizeof(ssid), 0, sizeof(ssid));
+	memset_s(key, sizeof(key), 0, sizeof(key));
 	if (asked != NULL) {
-		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
-		kfree_data(asked, sizeof(*asked));
+		memset_s(asked, asked_size, 0, asked_size);
+		kfree_data(asked, asked_size);
 	}
 	if (what != NULL) {
 		memset_s(what, sizeof(*what), 0, sizeof(*what));
