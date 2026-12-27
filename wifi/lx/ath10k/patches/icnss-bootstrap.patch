@@ -65,3 +65,10 @@
  
  static const struct of_device_id ath10k_snoc_dt_match[] = {
  	{ .compatible = "qcom,wcn3990-wifi",
+--- a/ath10k/mac.c
++++ b/ath10k/mac.c
+@@ -2875,0 +2876,4 @@
++	extern unsigned lx_os_option(const char *name);
++
++	if (lx_os_option("wifi_no_txbf"))
++		return 0;
