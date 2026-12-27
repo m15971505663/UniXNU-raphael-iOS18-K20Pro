@@ -360,3 +360,40 @@ regenerated the Wi-Fi service UUID; its service was moved first in `preferences.
 ServiceOrder and the persistent reboot re-verified en0 as primary. Old
 `boot-0311-swapsync1.img` remains available for rollback; the user still has to eye-test
 the gpucopy seam and hardware touch feel.
+
+### 2026-12-27 evening: 5 GHz key-install crash isolated to WCN3990 firmware limitation
+
+With the 5 GHz manual Join path fixed (900-byte `SET 20` parsing, 5 GHz rate table,
+`lx_os_lock` retry lock scope), a 5 GHz WPA2-PSK join now passes authentication,
+association, M1-M4 and reaches `WMI_VDEV_INSTALL_KEY`, but the WCN3990 firmware asserts
+there:
+
+- `wifi_no_keyinstall=1` skips the key install and the firmware does **not** crash
+  (association + subsequent scans keep working, until the AP deauths for missing keys).
+- `wifi_no_txbf=1`, `wifi_no_vht=1`, `wifi_no_ht=1`, 20 MHz (`wifi_wide=0`), and a
+  fresh join with no prior 2.4 GHz association all still crash at key install
+  (`MPSS changed ... wlan=0x2` → `firmware crashed!` → key install `-60`).
+- The stock firmware is `WLAN.HL.3.0.c2-00350-QCAHLSWMTPLZ-1` (2021-05-06); this is an
+  older WCN3990 WLAN firmware build. Similar 5 GHz key-install firmware crashes are
+  publicly reported on other WCN3990 devices (OnePlus 5/6T, aarch64-laptops issue #51).
+- Commit `2c7f468` (`need_ptk_4_way` forced for custom-stack station joins when
+  `vif->cfg.assoc` is set; `WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID` completes
+  `install_key_done`) was built (run `52114331650`, kernel `a5865d03…`) and RAM-tested;
+  the new condition block is present in the kernel disassembly, yet 5 GHz still crashes.
+  Missing `WMI_PEER_NEED_PTK_4_WAY` is therefore not the cause.
+- Current persistent boot remains `boot-opt4-0314-wifi18rates-release.img`
+  (`25b785d2…`, 2.4G auto-connect + DHCP + DNS verified); the experimental
+  `boot-opt4-0315-5gfix-release.img` (`934bee32…`) is kept as an unflashed candidate.
+  Next possible 5 GHz avenue (requires explicit approval) is evaluating a newer
+  WCN3990 `wlanmdsp.mbn` (e.g. HL.3.0.2) or waiting for a verified driver/firmware fix;
+  2.4 GHz WPA2-PSK remains the usable daily Wi-Fi path.
+
+### 2026-12-27 evening: patch 0315 power-off halt test
+
+RAM booted `boot-opt4-0314-poweroff-release.img` (`71a665d4…`), ran
+`/var/jb/sbin/halt` at 21:21:11: launchd clean shutdown/unmount, host USB disconnected
+21:21:16 and re-enumerated 1209:0001 at 21:21:26, booting back into the persistent
+`0314-wifi18rates` bootargs. Since `if_down_all()` cuts the log path before
+`PE_halt_restart` and USB VBUS stays present, this does not distinguish true PM8150
+SHUTDOWN followed by charger auto-boot from the old PSCI SYSTEM_OFF fallback; 0315 is
+left unverified/not flashed until a no-VBUS test or PMIC reset-reason diagnostic is done.
