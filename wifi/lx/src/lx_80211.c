@@ -2042,12 +2042,25 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    lx_os_nanoseconds() - began < 8000000000ull) {
 		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
 		if (++heartbeats % 5 == 0) {
+			bool retry = false;
 			lx_tell("lx: waiting for the handshake: %u mgmt frames, %u unicast, %u group, %u eapol in %llu ms\n",
 			    radio->mgmt, radio->received, radio->received_group, radio->eapol,
 			    (lx_os_nanoseconds() - began) / 1000000ull);
-			/* the start is retried every second, as a supplicant does (three tries) */
+			/* the start is retried every fifth heartbeat (100 ms), as a supplicant does (three tries) */
 			if (heartbeats <= 15 && lx_os_option("wifi_no_eapol_start") == 0) {
+				retry = true;
+			}
+			if (retry) {
+				/*
+				 * eapol_start() allocates a socket buffer, and linuxkpi_dev_alloc_skb()
+				 * takes lx_os_lock() itself: send it with the lock dropped, not re-entrantly.
+				 * (A fast handshake never reaches this retry; a slow 5 GHz one does.)
+				 */
+				lx_tell("lx: sending EAPOL-Start again (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
+				lx_os_unlock();
 				eapol_start(radio);
+				lx_os_lock();
+				lx_tell("lx: EAPOL-Start retry returned (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
 			}
 		}
 	}
