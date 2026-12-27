@@ -664,6 +664,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	struct hakios_sta_join *what;
 	uint32_t version, ssid_length, key_length, key_cipher, join_auth_lower, join_auth_upper;
 	uint8_t ssid[32], bssid[6], key[64];
+	char diag[64] = "";
 	int error;
 
 	if (request->req_len == sizeof(struct apple80211_assoc)) {
@@ -704,10 +705,44 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		memcpy(bssid, a->bssid, sizeof(bssid));
 		memcpy(key, a->key, sizeof(key));
 	}
+	/*
+	 * DIAGNOSTIC ONLY (temporary): locate the saved network's passphrase in the rest of
+	 * the modern request without printing any key bytes, and use it so the home join can
+	 * be tested. The fixed layout follows from the offset this reports.
+	 */
+	if (asked_size != sizeof(struct apple80211_assoc) && key_length >= 8 && key_length <= 63 &&
+	    key_cipher == CIPHER_PASSPHRASE && request->req_len > sizeof(struct apple80211_assoc_modern) &&
+	    request->req_len <= 1024) {
+		uint8_t saved_name[32], saved_pw[64], *whole;
+		unsigned saved_name_len = sizeof(saved_name), saved_pw_len = sizeof(saved_pw);
+
+		if (hakios_wifi_network(saved_name, &saved_name_len, saved_pw, &saved_pw_len) && saved_pw_len == key_length &&
+		    saved_name_len == ssid_length && !memcmp(saved_name, ssid, ssid_length) &&
+		    (whole = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO)) != NULL) {
+			if (copyin(request->req_data, whole, request->req_len) == 0) {
+				unsigned match = ~0u;
+
+				for (unsigned off = 0; off + key_length <= request->req_len; off++) {
+					if (!memcmp(whole + off, saved_pw, key_length)) {
+						match = off;
+						break;
+					}
+				}
+				if (match != ~0u) {
+					memset_s(key, sizeof(key), 0, sizeof(key));
+					memcpy(key, whole + match, key_length);
+				}
+				snprintf(diag, sizeof(diag), ", passphrase at %#x", match);
+			}
+			memset_s(whole, request->req_len, 0, request->req_len);
+			kfree_data(whole, request->req_len);
+		}
+		memset_s(saved_pw, sizeof(saved_pw), 0, sizeof(saved_pw));
+	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: layout %u bytes v%u, a name of %u bytes, %s access point, authentication %#x/%#x, "
-	    "a key of %u bytes of kind %u)", request->req_len, version, ssid_length, bssid[0] | bssid[1] | bssid[2] | bssid[3] |
-	    bssid[4] | bssid[5] ? "a given" : "any", join_auth_lower, join_auth_upper, key_length, key_cipher);
+	    "a key of %u bytes of kind %u%s)", request->req_len, version, ssid_length, bssid[0] | bssid[1] | bssid[2] | bssid[3] |
+	    bssid[4] | bssid[5] ? "a given" : "any", join_auth_lower, join_auth_upper, key_length, key_cipher, diag);
 	if (ssid_length == 0 || ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
