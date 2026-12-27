@@ -1,0 +1,62 @@
+raphael: real power off through PM8150 PON SHUTDOWN type + PS_HOLD release
+
+On raphael (SM8150), PSCI SYSTEM_OFF gave the user a reboot back into iOS
+instead of switching the phone off: the PM8150 PS_HOLD reset type is still
+whatever the bootloader left (a reset type), and releasing PS_HOLD makes the
+PMIC reset the SoC.  The downstream msm-poweroff + qpnp-power-on poweroff path
+first programs PS_HOLD_RST_CTL/CTL2 for PON_POWER_OFF_TYPE_SHUTDOWN (0x04) and
+then releases PS_HOLD; 0311 already added the PM8150 PON read/write allowlist
+and reset-type programming for reboots (warm 0x01 / hard 0x07).
+
+sweet_reboot_poweroff() (sweet_reboot.c) runs the same qpnp-power-on reset
+config with type 0x04 and drops PS_HOLD, returning only when the board is not
+raphael or PS_HOLD did not cut power.  sweet_usbctl's halt handler calls it
+for kPEHaltCPU before its old PSCI SYSTEM_OFF fallback, so the iOS "slide to
+power off" and the USB poweroff command really power off.
+
+diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
+diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
+index 0bf1d69..2356312 100644
+--- a/bsd/dev/sweet_reboot.c
++++ b/bsd/dev/sweet_reboot.c
+@@ -77,6 +77,7 @@ extern int sweet_ufs_flush_final(void);      /* bsd/dev/sweet_ufs.c: SYNCHRONIZE
+ #define SR_PON_RST_EN       0x80u          /* CTL2 bit 7: PS_HOLD reset enable */
+ #define SR_PON_OFF_MASK     0x0fu          /* CTL bits 3:0: power-off type */
+ #define SR_POFF_WARM        0x01u          /* PON_POWER_OFF_TYPE_WARM_RESET */
++#define SR_POFF_SHUTDOWN    0x04u          /* PON_POWER_OFF_TYPE_SHUTDOWN (0315: power off) */
+ #define SR_POFF_HARD        0x07u          /* PON_POWER_OFF_TYPE_HARD_RESET */
+ 
+ enum { SR_NORMAL = 0, SR_BOOTLOADER = 1, SR_RECOVERY = 2, SR_BERGAMOTA = 3 };
+@@ -257,6 +258,32 @@ sweet_reboot_note_panic(void)
+ 	sr_in_panic = true;
+ }
+ 
++/*
++ * 0315: power off raphael. PSCI SYSTEM_OFF on this firmware only resets the SoC
++ * (the PMIC's PS_HOLD reset type is still the bootloader's reset type), so the
++ * phone came back up into iOS. Program the PM8150 PON PS_HOLD type to SHUTDOWN
++ * (0x04, qpnp-power-on PON_POWER_OFF_TYPE_SHUTDOWN) and release PS_HOLD, as
++ * msm-poweroff + qpnp-power-on do for poweroff. Returns -1 when not applicable
++ * (not raphael / not initialised); once it starts it only returns if PS_HOLD
++ * did not cut power, so the caller can fall back.
++ */
++int
++sweet_reboot_poweroff(void)
++{
++	if (!sr_ready || !sweet_board_raphael() || sr_pshold == NULL) {
++		return -1;
++	}
++	sweet_spmi_atomic();
++	printf("SWEET REBOOT: powering off, PM8150 PON PS_HOLD type %#x\n", SR_POFF_SHUTDOWN);
++	sr_pon_reset_config(SR_POFF_SHUTDOWN);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*sr_pshold = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(2000 * 1000);
++	printf("SWEET REBOOT: PS_HOLD did not cut power\n");
++	return 0;
++}
++
+ /*
+  * Reset the SoC. Returns only if nothing reset it (or no reset was wanted:
+  * -1, the old behaviour). panic_restart: the call comes from a panic restart.

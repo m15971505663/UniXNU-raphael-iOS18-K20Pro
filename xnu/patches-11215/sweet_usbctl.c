@@ -20,8 +20,10 @@
  * PS_HOLD reset with the reboot reason.
  *
  * poweroff calls reboot_kernel(RB_HALT). This board had no power-off at all (a halt only spun), so this file installs
- * PE_halt_restart, which the platform expert calls last for kPEHaltCPU, to issue PSCI SYSTEM_OFF. That also makes the
- * iOS "slide to power off" really switch the phone off. Boot-arg sweetpoweroff=0 keeps the old halt.
+ * PE_halt_restart, which the platform expert calls last for kPEHaltCPU. On raphael (0315) PSCI SYSTEM_OFF only reset the
+ * SoC, so the PM8150 PON PS_HOLD type is set to SHUTDOWN (0x04) and PS_HOLD released (sweet_reboot_poweroff()); PSCI
+ * SYSTEM_OFF remains the path on the other boards. That also makes the iOS "slide to power off" really switch the phone
+ * off. Boot-arg sweetpoweroff=0 keeps the old halt.
  *
  * Related, already in the tree: boot-arg sweetreboot=bootloader makes a kernel panic reset into fastboot (0137).
  * All logs start with "SWEET USBCTL:".
@@ -44,6 +46,7 @@
 #if defined(__arm64__)
 
 extern int reboot_kernel(int howto, char *message);    /* sys/reboot.h, XNU_KERNEL_PRIVATE */
+extern int sweet_reboot_poweroff(void);                 /* bsd/dev/sweet_reboot.c: raphael PM8150 SHUTDOWN (0315) */
 extern void delay(int usec);
 /* bsd/kern/kern_newsysctl.c; no header declares it for this file (bsd/sys/sysctl.h has only the user-space one) */
 extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
@@ -68,7 +71,12 @@ static int
 usbctl_halt_restart(unsigned int type)
 {
 	if (type == kPEHaltCPU && usbctl_poweroff != 0) {
-		printf("SWEET USBCTL: halt -> PSCI SYSTEM_OFF\n");
+		if (sweet_reboot_poweroff() == 0) {
+			/* raphael: PM8150 PON setup + PS_HOLD release returned without cutting power */
+			printf("SWEET USBCTL: PM8150 power-off did not cut power, PSCI SYSTEM_OFF fallback\n");
+		} else {
+			printf("SWEET USBCTL: halt -> PSCI SYSTEM_OFF\n");
+		}
 		usbctl_psci_system_off();
 		delay(2000 * 1000);
 		printf("SWEET USBCTL: PSCI SYSTEM_OFF returned, halting as before\n");
