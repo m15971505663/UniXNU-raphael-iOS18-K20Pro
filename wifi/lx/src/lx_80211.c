@@ -1345,7 +1345,7 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 	    IEEE80211_STA_RX_BW_20;
 	sta->deflink.rx_nss = 1;
 	sta->deflink.smps_mode = IEEE80211_SMPS_OFF;
-	if (!lx_os_option("wifi_no_ht") && (e = element(elements, length, 45)) != NULL && e[1] >= 26 && band->ht_cap.ht_supported) {	/* HT capabilities */
+	if ((e = element(elements, length, 45)) != NULL && e[1] >= 26 && band->ht_cap.ht_supported) {	/* HT capabilities */
 		struct ieee80211_sta_ht_cap *ht = &sta->deflink.ht_cap;
 
 		ht->ht_supported = true;
@@ -1357,7 +1357,7 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 		memcpy(&ht->mcs, e + 5, sizeof(ht->mcs));
 		sta->deflink.rx_nss = ht->mcs.rx_mask[1] != 0 ? 2 : 1;
 	}
-	if (!lx_os_option("wifi_no_vht") && (e = element(elements, length, 191)) != NULL && e[1] >= 12 && band->vht_cap.vht_supported) {	/* VHT capabilities */
+	if ((e = element(elements, length, 191)) != NULL && e[1] >= 12 && band->vht_cap.vht_supported) {	/* VHT capabilities */
 		struct ieee80211_sta_vht_cap *vht = &sta->deflink.vht_cap;
 
 		vht->vht_supported = true;
@@ -1582,10 +1582,6 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwis
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
 	memcpy(conf->key, key, 16);
-	if (lx_os_option("wifi_no_keyinstall")) {
-		*error = 0;
-		return (conf);
-	}
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
@@ -1596,11 +1592,9 @@ static void
 key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise)
 {
 	if (*conf != NULL) {
-		if (!lx_os_option("wifi_no_keyinstall")) {
-			mutex_lock(&radio->wiphy->mtx);
-			radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
-			mutex_unlock(&radio->wiphy->mtx);
-		}
+		mutex_lock(&radio->wiphy->mtx);
+		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
+		mutex_unlock(&radio->wiphy->mtx);
 		explicit_bzero((*conf)->key, 16);
 		kfree(*conf);
 		*conf = NULL;

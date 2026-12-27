@@ -67,25 +67,27 @@
  	{ .compatible = "qcom,wcn3990-wifi",
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -2875,0 +2876,4 @@
-+	extern unsigned lx_os_option(const char *name);
-+
-+	if (lx_os_option("wifi_no_txbf"))
-+		return 0;
---- a/ath10k/mac.c
-+++ b/ath10k/mac.c
-@@ -2253,6 +2253,14 @@
+@@ -2253,6 +2253,13 @@
  		arg->peer_flags |= ar->wmi.peer_flags->need_gtk_2_way;
  	}
  
-+	/* lx custom stack has no cfg80211 BSS database: optional PTK 4-way flag */
-+	{
-+		extern unsigned lx_os_option(const char *name);
-+
-+		if (lx_os_option("wifi_ptk4way"))
-+			arg->peer_flags |= ar->wmi.peer_flags->need_ptk_4_way;
-+	}
++	/* Our custom lx_80211 stack has no cfg80211 BSS database, so the lookup above
++	 * can miss the RSNE.  Every station association it makes is a secured WPA2/WPA3
++	 * join with a four-way handshake; tell the firmware to expect one.
++	 */
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
++		arg->peer_flags |= ar->wmi.peer_flags->need_ptk_4_way;
 +
  	if (sta->mfp &&
  	    test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
  		     ar->running_fw->fw_file.fw_features)) {
+--- a/ath10k/wmi-tlv.c
++++ b/ath10k/wmi-tlv.c
+@@ -756,6 +756,7 @@
+ 		break;
+ 	case WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID:
+ 		ath10k_wmi_event_vdev_install_key_complete(ar, skb);
++		complete(&ar->install_key_done);
+ 		break;
+ 	case WMI_TLV_SERVICE_READY_EVENTID:
+ 		ath10k_wmi_event_service_ready(ar, skb);
