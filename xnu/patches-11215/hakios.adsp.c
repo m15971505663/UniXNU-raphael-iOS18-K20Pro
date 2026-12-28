@@ -3307,7 +3307,10 @@ hakios_adsp_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on < 1 || on > 11)) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
+	/* On raphael the xnu-11215 SWEET platform does not report the iOS 16
+	 * 0x00400000 soc-base; the board is known from hakios_is_raphael() instead
+	 * (hakios.wifi.c takes the same board-specific branch before its check). */
+	if (!hakios_is_raphael() && pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
 		return;
 	}
