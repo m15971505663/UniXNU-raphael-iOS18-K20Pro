@@ -169,7 +169,7 @@ static int hakios_wifi_firmware_lookups;
  */
 #define HAKIOS_WIFI_FW_DIR      "/usr/local/share/firmware/wifi/"
 #define HAKIOS_WIFI_FW_MAX      (32u << 20)
-#define HAKIOS_WIFI_FW_CACHE    64
+#define HAKIOS_WIFI_FW_CACHE    96      /* modem + WLAN + BT + ADSP segments (raphael) */
 
 static LCK_GRP_DECLARE(hakios_fw_lck_grp, "hakios_wifi_fw");
 static LCK_MTX_DECLARE(hakios_fw_lock, &hakios_fw_lck_grp);

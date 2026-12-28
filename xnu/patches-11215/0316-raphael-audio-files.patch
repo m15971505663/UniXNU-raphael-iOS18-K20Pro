@@ -1,0 +1,46 @@
+raphael: register the audio DSP / speaker path and start it from bsd_init
+
+The 0316 stage script installs bsd/dev/hakios.adsp.c, hakios.sound.c,
+hakios.guard.c, hakios.audio.c, hakios.speaker.c, the TFA9874 headers and
+bsd/sys/hakios.audio.h (ported from hackios-raphael iOS 16.5, adapted to
+xnu-11215). This patch adds the sources to the SWEET kernel build and calls
+hakios_audio_init() at devfs mount and hakios_adsp_init() after the radio /
+Bluetooth drivers are registered.
+
+Nothing runs unless boot-args ask for it: adsp=1 starts the audio DSP and
+keeps it up; sound=1..4 selects the raphael speaker probes / media path.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -134,4 +134,9 @@
+ bsd/dev/beryllium_wlan.c		standard
+ bsd/dev/beryllium_bt_hci.c		standard
+ bsd/dev/hakios.raphael-bt.c		standard
++bsd/dev/hakios.adsp.c			standard
++bsd/dev/hakios.audio.c			standard
++bsd/dev/hakios.guard.c			standard
++bsd/dev/hakios.sound.c			standard
++bsd/dev/hakios.speaker.c		standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -148,6 +148,7 @@
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
+ #include <sys/hakios.input.h>           /* for hakios_wifi_init() */
+ #include <sys/sweet_geoblock.h>         /* for sweet_geoblock_init() */
+ #include <sys/sweet_usbctl.h>           /* for sweet_usbctl_init() */
+ #include <sys/hakios.raphael-bt.h>      /* for raphael_bt_init() */
++#include <sys/hakios.audio.h>           /* for hakios_audio_init() */
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+@@ -1053,7 +1053,9 @@
+ 		devfs_kernel_mount(mounthere);
++		hakios_audio_init();            /* /dev/hakios-audio (bsd/dev/hakios.audio.c) */
+ 		hakios_wifi_init();             /* boot-arg wifi=1: the phone's Wi-Fi (bsd/dev/hakios.wifi.c) */
+ 		sweet_geoblock_init();         /* mainland-China IP filter, geoblock=0 turns it off (bsd/dev/sweet_geoblock.c) */
+ 		sweet_usbctl_init();           /* power off on halt; sweetctl=<key>: reboot/fastboot/off over USB (bsd/dev/sweet_usbctl.c) */
+ 		raphael_bt_init();             /* boot-arg raphael_bt=N: raphael WCN3990 Bluetooth (bsd/dev/hakios.raphael-bt.c) */
++		hakios_adsp_init();             /* boot-arg adsp=1: audio DSP (bsd/dev/hakios.adsp.c) */
+ 	}
+ #endif /* DEVFS */

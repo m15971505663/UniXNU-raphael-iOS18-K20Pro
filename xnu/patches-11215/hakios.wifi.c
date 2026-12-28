@@ -1112,6 +1112,7 @@ wifi_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned coun
 #include "hakios.raphael-bt-rpmh.h"
 
 /* Native pil_modem proxy votes: CX/MSS TURBO and the crystal oscillator. */
+static bool audio_proxy_active;          /* hakios_raphael_audio_proxy() raised the shared CX vote to 385 */
 static bool
 mpss_proxy(void)
 {
@@ -1137,7 +1138,7 @@ mpss_proxy(void)
 					uint32_t level = data[0] | data[1] << 8;
 
 					if (level == 0 && l != 0) break;
-					if (level >= 384) { values[i] = l; found = true; break; }
+					if (level >= ((audio_proxy_active && i == 0) ? 385u : 384u)) { values[i] = l; found = true; break; }
 				}
 			}
 		}
@@ -1146,6 +1147,51 @@ mpss_proxy(void)
 	}
 	/* shortcut: keep shared CX/XO proxy votes until reboot; replace with aggregated votes for normal Wi-Fi use. */
 	return wifi_rpmh_write(addresses, values, 3);
+}
+
+/*
+ * Audio shares CX and XO with MPSS. Keep the existing sticky proxy policy:
+ * raise only, never remove a shared Wi-Fi vote during an audio unvote.
+ * This helper serializes its votes with camera and Wi-Fi through rpmh_lock.
+ * DT lpass vdd_cx request is 0x181 (385); XO remains at the board's vote 3.
+ * Ported from hackios-raphael (bsd/dev/hakios.wifi.c), reached from hakios.adsp.c.
+ */
+bool
+hakios_raphael_audio_proxy(bool on)
+{
+	if (!hakios_is_raphael()) return false;
+	if (!on) return true; /* shared sticky votes are released by reboot */
+	lck_mtx_lock(&rpmh_lock);
+	const struct cmd_db_entry *cx = rpmh_resource("cx.lvl", 0);
+	const struct cmd_db_entry *xo = rpmh_resource("xo.lvl", 0);
+	uint32_t address[2] = { 0 }, value[2] = { 0, 3 }, current[2] = { 0 };
+	bool found = false, ok = false;
+	const uint32_t db_bytes = CMD_DB_SIZE - __offsetof(struct cmd_db_header, data);
+	if (!cx || !xo || ((cx->address >> 16) & 0xf) != 3 || ((xo->address >> 16) & 0xf) != 3) goto out;
+	address[0] = cx->address; address[1] = xo->address;
+	for (unsigned j = 0; j < 8; j++) {
+		const struct cmd_db_slave *slave = &cmd_db->slave[j];
+		const struct cmd_db_entry *first = (const void *)(cmd_db->data + slave->header_offset);
+		uint32_t start = (uint32_t)slave->data_offset + cx->offset;
+		if (cx < first || cx >= first + slave->count || start > db_bytes || cx->length > db_bytes - start) continue;
+		for (unsigned l = 0; l < cx->length / 2u; l++) {
+			const uint8_t *p = cmd_db->data + start + 2 * l;
+			uint32_t level = p[0] | p[1] << 8;
+			if (!level && l) break;
+			if (level >= 385) { value[0] = l; found = true; break; }
+		}
+	}
+	if (!found || !raphael_rpmh_read_locked(address[0], &current[0]) ||
+	    !raphael_rpmh_read_locked(address[1], &current[1])) goto out;
+	if (current[0] > value[0]) value[0] = current[0];
+	if (current[1] > value[1]) value[1] = current[1];
+	printf("raphael-audio: shared CX/XO proxy prior=%u/%u request=%u/%u (no shared downvote)\n",
+	    current[0], current[1], value[0], value[1]);
+	ok = wifi_rpmh_write_unlocked(address, value, 2);
+	if (ok) audio_proxy_active = true;
+out:
+	lck_mtx_unlock(&rpmh_lock);
+	return ok;
 }
 
 /* ---- step 4: the supplies themselves ------------------------------------------------------------------- */
