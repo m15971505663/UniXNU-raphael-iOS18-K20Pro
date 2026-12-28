@@ -93,6 +93,7 @@
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>	/* kmem_alloc() with KMA_* flags: moved out of vm_kern.h after xnu-8796 */
 #include <sys/hakios.audio.h>
 #include <sys/hakios.input.h>
 
